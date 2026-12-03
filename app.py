@@ -789,7 +789,8 @@ def render_index(name, all_data, path, options, key):
 
     return edited, calc, selected
 
-sensex_options = period_options(weekday=4)
+nifty_options = period_options(weekday=1)  # Wednesday-to-Tuesday cycle ends Tuesday
+sensex_options = period_options(weekday=4)  # Friday-to-Thursday cycle ends Thursday
 
 nifty_all = load_all(NIFTY_FILE)
 sensex_all = load_all(SENSEX_FILE)
