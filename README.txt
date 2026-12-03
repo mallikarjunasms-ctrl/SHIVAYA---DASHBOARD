@@ -1,4 +1,4 @@
-SHIVAYA — NIFTY & SENSEX WEEKLY DASHBOARD + NEXT DAY CLOSING PREDICTOR
+SHIVAYA — NIFTY & SENSEX WEEKLY DASHBOARD + NEXT DAY CLOSING PREDICTOR V2
 
 RENDER BUILD SETTINGS
 Build command:
@@ -19,7 +19,7 @@ EXISTING WEEKLY DASHBOARD — RETAINED
 - Original 11-column daily table and weekly total row retained.
 - Local CSV persistence and combined summary retained.
 
-NEW TAB: SHIVAYA NEXT DAY CLOSING PREDICTOR
+NEW TAB: SHIVAYA NEXT DAY CLOSING PREDICTOR — V2
 - Forecasts NIFTY 50 and SENSEX separately.
 - Outputs Bullish / Bearish / Sideways, estimated next-session close, estimated move,
   and a historical-error-based upper/lower range.
@@ -34,19 +34,30 @@ NEW TAB: SHIVAYA NEXT DAY CLOSING PREDICTOR
   forecast feature row; it is never used as a historical close, training label or backtest
   actual. Reports directional accuracy, MAE, RMSE, mean error, 80th percentile absolute
   error, previous-close baseline MAE and recent prediction-vs-actual rows.
-- The model is used only when its walk-forward MAE beats the previous-close baseline.
-  Otherwise the estimate falls back to the previous-close benchmark and displays a
-  warning. This is a conservative fallback, not a guarantee of forecast accuracy.
+- V2 compares four candidates: regularized Ridge, recent-return drift, a capped
+  short-momentum estimate and previous-close (zero-change) benchmark.
+- At each historical test session, the selected candidate is chosen only from the
+  earlier out-of-sample forecast errors. It never selects a model using that session's
+  actual close or any later observations.
+- A candidate must show at least a 5% MAE advantage over the previous-close benchmark
+  in the recent selection window; otherwise V2 falls back to previous close.
+- The displayed confidence is LOW or MODERATE, not a probability. LOW is used when
+  there is insufficient validation, the baseline is not beaten, or the predicted move
+  is too small relative to volatility.
 
 MODEL DETAILS / INTERPRETATION
-- Regularized linear regression with lagged returns, opening gap, intraday return,
-  daily range, close location, EMA distance, RSI, volatility, ATR and volume change.
-- The next close estimate is the latest close multiplied by the predicted next-session
-  return. Direction uses a volatility-aware dead zone to avoid calling tiny moves a trend.
-- The upper/lower range is based on the 80th percentile of historical walk-forward
-  absolute close errors. It is an empirical guide, not a guaranteed 80% probability band.
-- Directional accuracy is a historical backtest statistic, not a calibrated probability
-  that the next forecast will be correct. Re-check after new data and regime changes.
+- V2 uses daily OHLC price structure: lagged returns, opening gap, intraday return,
+  range, close location, EMA trend/slope, RSI, realized volatility, ATR and distance
+  from prior 20-session high/low. External sentiment inputs are not fabricated.
+- GIFT NIFTY, India VIX, global indices, futures positioning and options OI/Greeks are
+  NOT connected in this build. They are not included in the model until real data
+  sources and mappings are implemented and validated.
+- The next close estimate is the latest available close multiplied by the selected
+  next-session return estimate. Extreme returns are capped using recent ATR.
+- The upper/lower range is based on recent walk-forward absolute close errors. It is
+  an empirical error range, not a guaranteed 80% probability interval.
+- Backtest accuracy is not a probability that tomorrow's forecast will be correct.
+  Large regime shifts, news and overnight gaps can still cause substantial errors.
 - No orders are placed. Forecasts are research estimates, not investment advice.
 
 DHANHQ DATA NOTES

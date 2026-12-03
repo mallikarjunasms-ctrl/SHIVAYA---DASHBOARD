@@ -362,434 +362,87 @@ def save_predictor_csv(index_name, df):
     out.reset_index().to_csv(path, index=False)
 
 def render_predictor_index(index_name, months):
-    """Render one full forecast card with historical validation, not placeholder data."""
+    """Simple decision-support card; technical validation stays in an expander."""
     history = load_predictor_csv(index_name)
     st.markdown(f"### {index_name}")
     if history.empty:
-        st.info("No predictor history saved yet. Use **Fetch DhanHQ history + live snapshot** above.")
+        st.info("No predictor history saved yet. Use **Fetch history + live snapshot** above.")
         return
     try:
         live_input = load_live_predictor_candle(index_name)
         result = forecast_next_close(history, current_candle=live_input)
-        direction = result["direction"]
-        tone = {"BULLISH": "🟢", "BEARISH": "🔴", "SIDEWAYS": "🟡"}.get(direction, "⚪")
-        st.markdown(f"#### {tone} {direction}  ·  Forecast for next trading session")
-        state_note = "LIVE / PROVISIONAL input" if result.get("provisional") else "completed daily candle"
-        st.caption(f"Based on {state_note} through {result['as_of']} · {len(history):,} completed daily candles")
-        if not result.get("model_used"):
-            st.warning("The statistical model did not beat the previous-close baseline in walk-forward testing. The displayed estimate therefore falls back to the previous-close benchmark (Sideways), rather than showing an unreliable model move.")
-
-        a, b, c = st.columns(3)
-        a.metric("Estimated next close", fmt(result["predicted_close"]), f"{result['predicted_return_pct']:+.3f}%")
-        b.metric("Latest available close", fmt(result["base_close"]))
-        c.metric("Historical error range", f"{fmt(result['lower_range'])} – {fmt(result['upper_range'])}")
-
-        bt = result["backtest"]
         metrics = result["metrics"]
-        st.markdown("**Walk-forward backtest**")
-        if metrics.get("samples", 0):
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Directional accuracy", f"{metrics['directional_accuracy']:.1f}%")
-            m2.metric("Forecast samples", f"{metrics['samples']:,}")
-            m3.metric("Mean absolute error", fmt(metrics["mae"]))
-            m4.metric("RMSE", fmt(metrics["rmse"]))
-            st.caption(f"Previous-close baseline MAE: {fmt(metrics.get('baseline_mae'))} points · Model beats baseline: {'Yes' if metrics.get('beats_baseline') else 'No'}")
-
-            if not bt.empty:
-                chart = bt.tail(30).copy()
-                chart["date"] = pd.to_datetime(chart["date"])
-                chart = chart.set_index("date")[["predicted_close", "actual_close"]]
-                chart = chart.rename(columns={"predicted_close": "Predicted close", "actual_close": "Actual next close"})
-                st.line_chart(chart, use_container_width=True)
-
-                st.markdown("**Recent backtest sessions**")
-                recent = bt.tail(15).copy()
-                recent["date"] = pd.to_datetime(recent["date"]).dt.strftime("%d-%b-%Y")
-                recent = recent.rename(columns={
-                    "date": "Forecast date", "predicted_close": "Predicted close",
-                    "actual_close": "Actual next close", "predicted_return_pct": "Predicted move %",
-                    "actual_return_pct": "Actual move %", "direction_correct": "Direction correct",
-                    "absolute_error": "Absolute error",
-                })
-                st.dataframe(recent[["Forecast date", "Predicted close", "Actual next close", "Predicted move %", "Actual move %", "Direction correct", "Absolute error"]], use_container_width=True, hide_index=True)
-            st.caption(f"Mean signed error: {fmt(metrics['mean_error'])} points · 80th percentile absolute error: {fmt(metrics['residual_abs_q80'])} points")
-            st.caption("Backtest forecasts are generated one session at a time using only data available at each forecast date. Historical accuracy is not a probability of tomorrow's forecast being correct.")
+        bt = result["backtest"]
+        reliable_edge = bool(result.get("model_used")) and bool(metrics.get("beats_baseline")) and metrics.get("samples", 0) >= 20
+        direction = result["direction"] if reliable_edge else "NO RELIABLE EDGE"
+        emoji = {"BULLISH": "🟢", "BEARISH": "🔴", "SIDEWAYS": "🟡", "NO RELIABLE EDGE": "⚪"}.get(direction, "⚪")
+        confidence = result.get("confidence", "LOW") if reliable_edge else "LOW"
+        state_note = "live provisional price" if result.get("provisional") else "last completed daily close"
+        st.caption(f"Forecast for the next trading session · Inputs through {result['as_of']} · {len(history):,} completed daily candles · Based on {state_note}")
+        st.markdown(f"#### {emoji} {direction}")
+        if not reliable_edge:
+            st.warning("The model has not demonstrated a reliable improvement over simply carrying forward the latest close. This does not mean the market will be sideways; it means there is no dependable directional signal.")
+        elif confidence == "LOW":
+            st.warning("The model indicates a direction, but confidence is low. Wait for price-action confirmation; do not trade from this estimate alone.")
         else:
-            st.info(metrics.get("message", "Not enough history to calculate backtest metrics."))
+            st.info("The model has shown an improvement over the previous-close benchmark in its historical test. This remains an estimate, not a guaranteed market outcome.")
+
+        a, b = st.columns(2)
+        a.metric("Latest completed / available close", fmt(result["base_close"]))
+        if reliable_edge:
+            b.metric("Estimated next close", fmt(result["predicted_close"]), f"{result['predicted_return_pct']:+.3f}%")
+        else:
+            b.metric("Reference close (not a forecast)", fmt(result["base_close"]), "No reliable directional edge")
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Expected move", f"{result['predicted_return_pct']:+.3f}%" if reliable_edge else "Not reliable")
+        c2.metric("Confidence", confidence)
+        band = result.get("range_band_points")
+        c3.metric("Historical error band", f"±{fmt(band)} points" if band is not None else "Unavailable")
+        if reliable_edge and band is not None:
+            st.caption(f"Illustrative error band around estimate: {fmt(result['lower_range'])} to {fmt(result['upper_range'])}. This is based on recent backtest errors, not a guaranteed trading range.")
+        elif not reliable_edge:
+            st.caption("No price target is being recommended because the model did not beat the simple previous-close benchmark.")
+        if direction == "BULLISH":
+            st.markdown("**What this means:** The model leans upward. Wait for bullish price-action confirmation before considering a trade.")
+        elif direction == "BEARISH":
+            st.markdown("**What this means:** The model leans downward. Wait for bearish price-action confirmation before considering a trade.")
+        else:
+            st.markdown("**What this means:** There is no dependable directional forecast. Wait for a clear breakout or breakdown.")
+
+        with st.expander("Prediction accuracy and detailed backtest"):
+            if metrics.get("samples", 0):
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Correct direction", f"{metrics['directional_accuracy']:.1f}%")
+                m2.metric("Tested forecasts", f"{metrics['samples']:,}")
+                m3.metric("Average error (MAE)", f"{fmt(metrics['mae'])} points")
+                m4.metric("Large-error measure (RMSE)", f"{fmt(metrics['rmse'])} points")
+                baseline_mae = metrics.get("baseline_mae", 0)
+                improvement = baseline_mae - metrics.get("mae", 0)
+                st.write(f"**Simple previous-close benchmark error:** {fmt(baseline_mae)} points")
+                st.write(f"**Model improvement over benchmark:** {fmt(improvement)} points")
+                st.write("**Benchmark result:** " + ("Model performed better in this backtest." if metrics.get("beats_baseline") else "Model did not beat the previous-close benchmark."))
+                st.caption(f"Mean signed error: {fmt(metrics['mean_error'])} points · 80% of absolute errors were at or below {fmt(metrics['residual_abs_q80'])} points.")
+                mix = metrics.get("model_mix", {})
+                if mix:
+                    st.caption("Methods selected during testing: " + " · ".join(f"{name}: {count}" for name, count in mix.items()))
+                if not bt.empty:
+                    chart = bt.tail(30).copy()
+                    chart["date"] = pd.to_datetime(chart["date"])
+                    chart = chart.set_index("date")[["predicted_close", "actual_close"]]
+                    chart = chart.rename(columns={"predicted_close": "Predicted close", "actual_close": "Actual close"})
+                    st.line_chart(chart, use_container_width=True)
+                    recent = bt.tail(15).copy()
+                    recent["date"] = pd.to_datetime(recent["date"]).dt.strftime("%d-%b-%Y")
+                    recent = recent.rename(columns={"date": "Forecast date", "predicted_close": "Predicted close", "actual_close": "Actual close", "predicted_return_pct": "Predicted move %", "actual_return_pct": "Actual move %", "direction_correct": "Direction correct", "absolute_error": "Error (points)"})
+                    st.dataframe(recent[["Forecast date", "Predicted close", "Actual close", "Predicted move %", "Actual move %", "Direction correct", "Error (points)"]], use_container_width=True, hide_index=True)
+                st.caption("Walk-forward testing predicts one session at a time using only information available before that session. Historical accuracy is not the probability that the next forecast will be correct.")
+            else:
+                st.info(metrics.get("message", "Not enough history to calculate backtest metrics."))
         st.caption(f"Saved data through {pd.Timestamp(history.index.max()).date()} · Selected fetch window: {months} months")
     except Exception as exc:
         st.warning(f"Forecast unavailable: {exc}")
 
 
-def _find_option_daily_rows(node):
-    """Parse the rolling-option response, accepting Dhan's array or row layouts."""
-    rows = []
-    if isinstance(node, dict):
-        # Some responses return parallel arrays under data.
-        keys = {str(k).lower(): k for k in node.keys()}
-        date_key = next((keys[k] for k in ("timestamp", "date", "time") if k in keys), None)
-        open_key = keys.get("open")
-        close_key = keys.get("close")
-        if date_key and open_key and close_key:
-            dates, opens, closes = node[date_key], node[open_key], node[close_key]
-            if isinstance(dates, list) and isinstance(opens, list) and isinstance(closes, list):
-                for i in range(min(len(dates), len(opens), len(closes))):
-                    dt = _to_trading_date(dates[i])
-                    if dt:
-                        strike_values = node.get(keys.get("strike"), [])
-                        rows.append({
-                            "date": dt,
-                            "open": pd.to_numeric(opens[i], errors="coerce"),
-                            "close": pd.to_numeric(closes[i], errors="coerce"),
-                            "strike": pd.to_numeric(strike_values[i], errors="coerce")
-                                if isinstance(strike_values, list) and i < len(strike_values) else pd.NA,
-                        })
-                if rows:
-                    return rows
-        # Row-oriented response.
-        if any(k in keys for k in ("date", "timestamp", "time")) and open_key and close_key:
-            raw_date = node.get(date_key)
-            dt = _to_trading_date(raw_date)
-            if dt:
-                rows.append({
-                    "date": dt,
-                    "open": pd.to_numeric(node[open_key], errors="coerce"),
-                    "close": pd.to_numeric(node[close_key], errors="coerce"),
-                    "strike": pd.to_numeric(node.get(keys.get("strike")), errors="coerce"),
-                })
-                return rows
-        for value in node.values():
-            rows.extend(_find_option_daily_rows(value))
-    elif isinstance(node, list):
-        for value in node:
-            rows.extend(_find_option_daily_rows(value))
-    return rows
-
-def fetch_expired_atm_option(index_name, start_date, end_date, option_type):
-    cfg = INDEX_CONFIG[index_name]
-    payload = {
-        "exchangeSegment": cfg["option_segment"],
-        # Dhan API schema expects numeric interval and securityId values.
-        "interval": 1,
-        "securityId": int(cfg["security_id"]),
-        "instrument": "OPTIDX",
-        "expiryFlag": "WEEK",
-        # Expired-options endpoint: 1=near, 2=next, 3=far.
-        "expiryCode": 1,
-        "strike": "ATM",
-        "drvOptionType": option_type,
-        # Use the full documented field set to avoid schema/field validation ambiguity.
-        "requiredData": ["open", "high", "low", "close", "iv", "volume", "strike", "oi", "spot"],
-        "fromDate": start_date.isoformat(),
-        "toDate": (end_date + timedelta(days=1)).isoformat(),
-    }
-    try:
-        response = dhan_post("/charts/rollingoption", payload)
-    except Exception as exc:
-        # Show the non-secret request parameters to make any remaining
-        # Dhan validation issue diagnosable from the Render page.
-        safe_payload = {k: v for k, v in payload.items()}
-        raise RuntimeError(
-            f"{exc}\n\nRolling-option request parameters (no credentials): {safe_payload}"
-        ) from exc
-    rows = _find_option_daily_rows(response)
-    if not rows:
-        raise RuntimeError(
-            f"Dhan returned no historical {option_type} ATM option candles for {index_name}. "
-            "Expired-option history depends on Dhan's supported expiry/date range."
-        )
-
-    # The rolling-option endpoint returns intraday candles. Convert them to
-    # daily session open (first candle) and close (last candle).
-    grouped = {}
-    for row in rows:
-        grouped.setdefault(row["date"], []).append(row)
-    daily = {}
-    for trading_date, candles in grouped.items():
-        daily[trading_date] = {
-            "date": trading_date,
-            "open": candles[0].get("open"),
-            "close": candles[-1].get("close"),
-            "strike": next(
-                (c.get("strike") for c in candles if not pd.isna(c.get("strike"))),
-                pd.NA,
-            ),
-        }
-    return daily
-
-def fetch_live_option_chain(index_name):
-    cfg = INDEX_CONFIG[index_name]
-    base_payload = {
-        "UnderlyingScrip": cfg["security_id"],
-        "UnderlyingSeg": cfg["index_segment"],
-    }
-    expiry_response = dhan_post("/optionchain/expirylist", base_payload)
-    expiry_data = expiry_response.get("data", []) if isinstance(expiry_response, dict) else []
-    if not expiry_data:
-        raise RuntimeError(f"Dhan did not return an option expiry for {index_name}.")
-    expiry = sorted(str(x) for x in expiry_data)[0]
-
-    # Dhan documents a 3-second interval between unique option-chain requests.
-    time.sleep(3.1)
-    chain_response = dhan_post(
-        "/optionchain",
-        {**base_payload, "Expiry": expiry},
-    )
-    data = chain_response.get("data", {}) if isinstance(chain_response, dict) else {}
-    spot = pd.to_numeric(data.get("last_price"), errors="coerce")
-    option_map = data.get("oc", {})
-    if pd.isna(spot) or not option_map:
-        raise RuntimeError(f"Dhan option chain response was incomplete for {index_name}.")
-
-    strike_key = min(option_map.keys(), key=lambda k: abs(float(k) - float(spot)))
-    atm_strike = float(strike_key)
-    atm = option_map[strike_key]
-    ce = atm.get("ce", {}) or {}
-    pe = atm.get("pe", {}) or {}
-    return {
-        "expiry": expiry,
-        "spot": float(spot),
-        "strike": atm_strike,
-        "call_ltp": pd.to_numeric(ce.get("last_price"), errors="coerce"),
-        "put_ltp": pd.to_numeric(pe.get("last_price"), errors="coerce"),
-    }
-
-def merge_dhan_historical(index_name, start_date, end_date, existing):
-    index_rows = fetch_index_history(index_name, start_date, end_date)
-    call_rows = fetch_expired_atm_option(index_name, start_date, end_date, "CALL")
-    put_rows = fetch_expired_atm_option(index_name, start_date, end_date, "PUT")
-
-    out = existing.copy()
-    for i, row in out.iterrows():
-        dt = datetime.strptime(row["Date"], "%d-%m-%Y").date().isoformat()
-        idx = index_rows.get(dt)
-        call = call_rows.get(dt)
-        put = put_rows.get(dt)
-
-        if idx:
-            out.at[i, "INDEX OPEN"] = idx["open"]
-            out.at[i, "INDEX CLOSE"] = idx["close"]
-            # Previous trading session close is used as the gap reference.
-            prior_dates = [d for d in index_rows.keys() if d < dt]
-            if prior_dates:
-                prev_close = index_rows[max(prior_dates)]["close"]
-                out.at[i, "GAP UP / DOWN POINTS"] = idx["open"] - prev_close
-        if call:
-            out.at[i, "CALL Premium open Value"] = call["open"]
-            out.at[i, "CALL Premium Closing Value"] = call["close"]
-            if not pd.isna(call.get("strike")):
-                out.at[i, "ATM STRIKE PRICE"] = call["strike"]
-        if put:
-            out.at[i, "PUT Premium open Value"] = put["open"]
-            out.at[i, "PUT Premium Closing Value"] = put["close"]
-            if not pd.isna(put.get("strike")) and pd.isna(out.at[i, "ATM STRIKE PRICE"]):
-                out.at[i, "ATM STRIKE PRICE"] = put["strike"]
-    return out
-
-def merge_dhan_live(index_name, existing):
-    cfg = INDEX_CONFIG[index_name]
-    quote_response = dhan_post(
-        "/marketfeed/ohlc",
-        {cfg["index_segment"]: [cfg["security_id"]]},
-    )
-    quote_root = quote_response.get("data", {}).get(cfg["index_segment"], {})
-    quote = quote_root.get(str(cfg["security_id"]), {})
-    ohlc = quote.get("ohlc", {}) or {}
-    live_price = pd.to_numeric(quote.get("last_price"), errors="coerce")
-    live_open = pd.to_numeric(ohlc.get("open"), errors="coerce")
-    if pd.isna(live_price) or pd.isna(live_open):
-        raise RuntimeError(f"Dhan live index quote was incomplete for {index_name}.")
-
-    chain = fetch_live_option_chain(index_name)
-    today = date.today()
-    today_text = today.strftime("%d-%m-%Y")
-    out = existing.copy()
-    matches = out.index[out["Date"] == today_text].tolist()
-    if not matches:
-        raise RuntimeError(
-            f"Today ({today_text}) is not part of the selected weekly period. "
-            "Select the current weekly period to add live values."
-        )
-    i = matches[0]
-    out.at[i, "INDEX OPEN"] = live_open
-    out.at[i, "INDEX CLOSE"] = live_price  # live LTP until official close is available
-    out.at[i, "ATM STRIKE PRICE"] = chain["strike"]
-    out.at[i, "CALL Premium open Value"] = pd.NA
-    out.at[i, "CALL Premium Closing Value"] = chain["call_ltp"]
-    out.at[i, "PUT Premium open Value"] = pd.NA
-    out.at[i, "PUT Premium Closing Value"] = chain["put_ltp"]
-
-    # Live gap reference: latest prior daily close from Dhan.
-    hist = fetch_index_history(index_name, today - timedelta(days=12), today)
-    prior_dates = [d for d in hist.keys() if d < today.isoformat()]
-    if prior_dates:
-        out.at[i, "GAP UP / DOWN POINTS"] = live_open - hist[max(prior_dates)]["close"]
-    return out, chain
-
-
-def render_index(name, all_data, path, options, key):
-    labels = [x[0] for x in options]
-    cycle_weekday = 2 if name == "NIFTY 50" else 4
-    default_start = current_period_start(cycle_weekday)
-    default_label = next(
-        (label for label, start in options if start == default_start),
-        labels[-1],
-    )
-    selected = st.selectbox(
-        f"Select {name} weekly period",
-        labels,
-        index=labels.index(default_label),
-        key=f"{key}_week_lov",
-    )
-    start = dict(options)[selected]
-    end = start + timedelta(days=6)
-    st.caption(
-        f"Weekly cycle: {start:%A, %d %b %Y} to {end:%A, %d %b %Y} "
-        " | Saturday and Sunday are excluded."
-    )
-
-    period_df = get_period_data(all_data, start)
-
-    # Keep the weekly total as the final row inside the SAME editable grid.
-    # The total is refreshed after Save; total-row values are never persisted
-    # as daily records.
-    daily_numeric = numeric(period_df)
-    total_row = {
-        "DAY": "WEEKLY TOTAL",
-        "Date": "",
-        "GAP UP / DOWN POINTS": daily_numeric["GAP UP / DOWN POINTS"].sum(min_count=1),
-        "INDEX OPEN": pd.NA,
-        "INDEX CLOSE": pd.NA,
-        "DIFFERENCE": daily_numeric["DIFFERENCE"].sum(min_count=1),
-        "ATM STRIKE PRICE": pd.NA,
-        "CALL Premium open Value": pd.NA,
-        "CALL Premium Closing Value": pd.NA,
-        "PUT Premium open Value": pd.NA,
-        "PUT Premium Closing Value": pd.NA,
-    }
-    editor_data = pd.concat(
-        [period_df, pd.DataFrame([total_row], columns=COLUMNS)],
-        ignore_index=True,
-    )
-
-    revision_key = f"{key}_editor_revision_{start.isoformat()}"
-    if revision_key not in st.session_state:
-        st.session_state[revision_key] = 0
-    editor_key = f"{key}_editor_{start.isoformat()}_{st.session_state[revision_key]}"
-
-    edited_with_total = st.data_editor(
-        editor_data,
-        key=editor_key,
-        use_container_width=True,
-        hide_index=True,
-        num_rows="fixed",
-        column_config={
-            "DAY": st.column_config.TextColumn(disabled=True, width="small"),
-            "Date": st.column_config.TextColumn(disabled=True, width="small"),
-            "GAP UP / DOWN POINTS": st.column_config.NumberColumn(format="%.2f", help="Positive = gap up; negative = gap down."),
-            "INDEX OPEN": st.column_config.NumberColumn(format="%.2f"),
-            "INDEX CLOSE": st.column_config.NumberColumn(format="%.2f"),
-            "DIFFERENCE": st.column_config.NumberColumn(disabled=True, format="%.2f"),
-            "ATM STRIKE PRICE": st.column_config.NumberColumn(format="%d"),
-            "CALL Premium open Value": st.column_config.NumberColumn(format="%.2f"),
-            "CALL Premium Closing Value": st.column_config.NumberColumn(format="%.2f"),
-            "PUT Premium open Value": st.column_config.NumberColumn(format="%.2f"),
-            "PUT Premium Closing Value": st.column_config.NumberColumn(format="%.2f"),
-        },
-    )
-
-    # Exclude the displayed summary row from all daily calculations and storage.
-    edited = edited_with_total.iloc[:-1][COLUMNS].copy()
-    calc = numeric(edited)
-
-    st.markdown("**DhanHQ data controls**")
-    fetch_hist_col, fetch_live_col = st.columns(2)
-    with fetch_hist_col:
-        if st.button(f"📥 Fetch historical data — {name}", key=f"hist_{key}_{start.isoformat()}"):
-            try:
-                with st.spinner(f"Fetching {name} historical index and ATM option data from DhanHQ..."):
-                    fetched = merge_dhan_historical(name, start, end, edited)
-                    save_period(all_data, fetched, path)
-                    st.session_state[revision_key] += 1
-                st.success("Historical data fetched and saved. The table will refresh.")
-                st.rerun()
-            except Exception as exc:
-                st.error(str(exc))
-    with fetch_live_col:
-        if st.button(f"🔴 Fetch live snapshot — {name}", key=f"live_{key}_{start.isoformat()}"):
-            try:
-                with st.spinner(f"Fetching {name} live index and ATM option-chain data from DhanHQ..."):
-                    fetched, live_chain = merge_dhan_live(name, edited)
-                    save_period(all_data, fetched, path)
-                    st.session_state[revision_key] += 1
-                st.success(
-                    f"Live snapshot saved. ATM {live_chain['strike']:.0f}, "
-                    f"expiry {live_chain['expiry']}. Index close field shows live LTP until market close."
-                )
-                st.rerun()
-            except Exception as exc:
-                st.error(str(exc))
-
-    calc = numeric(edited)
-
-    m1, m2, m3 = st.columns(3)
-    valid_diff = calc["DIFFERENCE"].dropna()
-    valid_call = calc["CALL Premium Change"].dropna()
-    valid_put = calc["PUT Premium Change"].dropna()
-    m1.metric("Weekly index movement", fmt(valid_diff.sum()) if len(valid_diff) else "—")
-    m2.metric("Weekly CALL premium change", fmt(valid_call.sum()) if len(valid_call) else "—")
-    m3.metric("Weekly PUT premium change", fmt(valid_put.sum()) if len(valid_put) else "—")
-
-    left, right = st.columns(2)
-    with left:
-        if st.button(f"💾 Save {name} week", key=f"save_{key}_{start.isoformat()}"):
-            save_period(all_data, edited, path)
-            st.session_state[revision_key] += 1
-            st.success(f"{name} data saved for {selected}.")
-            st.rerun()
-    with right:
-        st.download_button(
-            f"⬇️ Download {name} selected week CSV",
-            edited[COLUMNS].to_csv(index=False).encode("utf-8"),
-            file_name=f"{key}_{start:%Y%m%d}_weekly.csv",
-            mime="text/csv",
-            key=f"download_{key}_{start.isoformat()}",
-        )
-
-    chart = calc[["Date", "INDEX OPEN", "INDEX CLOSE"]].dropna(
-        subset=["INDEX OPEN", "INDEX CLOSE"]
-    )
-    st.markdown("**Open vs Close chart**")
-    if not chart.empty:
-        st.line_chart(chart.set_index("Date"), use_container_width=True)
-    else:
-        st.info("Enter opening and closing values to display the chart.")
-
-    return edited, calc, selected
-
-st.title("📊 NIFTY & SENSEX Weekly Market Dashboard")
-st.caption("Select a weekly date range from the LOV, enter daily values, and save each week. Saved weeks remain available when you switch periods.")
-
-with st.sidebar:
-    st.subheader("Weekly date rules")
-    st.write("**NIFTY 50:** Wednesday → Tuesday")
-    st.write("Trading days: Wednesday, Thursday, Friday, Monday, Tuesday.")
-    st.divider()
-    st.write("**SENSEX:** Friday → Thursday")
-    st.write("Trading days: Friday, Monday, Tuesday, Wednesday, Thursday.")
-    st.caption("Saturday and Sunday are excluded.")
-    st.divider()
-    st.write("Difference = Close − Open")
-    st.write("Premium change = Closing premium − Opening premium")
-    st.divider()
-    st.subheader("DhanHQ connection")
-    st.write("Credentials are read from Render Environment Variables.")
-    st.caption("Required: DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN")
-    st.caption("Historical expired-option data and live option-chain data require Dhan Data API access.")
-
-# Historical and future LOV periods: 01-Jan-2015 through 31-Dec-2035.
-# NIFTY cycles begin on Wednesday; SENSEX cycles begin on Friday.
-nifty_options = period_options(weekday=2)
 sensex_options = period_options(weekday=4)
 
 nifty_all = load_all(NIFTY_FILE)
@@ -826,8 +479,8 @@ with tab_summary:
     )
 
 with tab_predictor:
-    st.subheader("SHIVAYA — Next Day Closing Predictor")
-    st.caption("Live DhanHQ index data · next-session close estimate · historical walk-forward validation")
+    st.subheader("SHIVAYA — Tomorrow’s Market View")
+    st.caption("A simple view of expected direction, estimated close and confidence for NIFTY 50 and SENSEX. Detailed testing is kept below each index.")
     control_col, action_col = st.columns([1, 2])
     with control_col:
         lookback = st.selectbox("Historical training window", [6, 12, 24], index=1, format_func=lambda x: f"{x} months", key="predictor_lookback")
@@ -863,14 +516,16 @@ with tab_predictor:
         for failure in failures:
             st.error(failure)
         st.rerun()
-    st.info("During market hours, a valid live index candle is used only as a provisional forecast input and is excluded from model training/backtesting. Outside market hours, the forecast uses the latest completed daily candle. The next-session estimate updates when you fetch fresh data.")
+    st.info("During market hours, the live index price may update the provisional forecast. Historical testing uses completed daily candles only. Select a history period and fetch fresh data to refresh both indices.")
     pred_left, pred_right = st.columns(2)
     with pred_left:
         render_predictor_index("NIFTY 50", lookback)
     with pred_right:
         render_predictor_index("SENSEX", lookback)
     st.divider()
-    st.caption("Model inputs: lagged returns, opening gap, intraday range, close location, EMA distance, RSI, volatility, ATR and volume change. Validation: expanding-window walk-forward with no shuffled train/test split. Forecasts are estimates, not guaranteed closing prices or trade signals.")
+    with st.expander("How this forecast is calculated and current data limitations"):
+        st.write("The predictor uses daily OHLC price structure, momentum, EMA trend, RSI, volatility, ATR and prior 20-session high/low context. It compares statistical candidates against a simple previous-close benchmark using walk-forward testing.")
+        st.write("GIFT NIFTY, India VIX, global markets and options OI/Greeks are not connected and are not included. Forecasts are estimates, not guaranteed closing prices or trade signals.")
 
 st.divider()
 st.caption("SHIVAYA weekly NIFTY/SENSEX dashboard with DhanHQ historical/live data controls and a separate next-day closing forecast with walk-forward backtesting.")
