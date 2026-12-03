@@ -538,7 +538,10 @@ def fetch_expired_atm_option(index_name, start_date, end_date, option_type):
     for chunk_start, chunk_end_exclusive in _date_chunks(supported_start, supported_end):
         payload = {
             "exchangeSegment": cfg["option_segment"],
-            "interval": "1",
+            # Match the official DhanHQ Python SDK payload type (integer).
+            # Some API schema mirrors describe this as a string enum; if Dhan
+            # rejects the integer form, retry once using the string form below.
+            "interval": 1,
             "securityId": int(cfg["security_id"]),
             "instrument": cfg["instrument"],
             "expiryFlag": cfg["expiry_flag"],
@@ -552,11 +555,25 @@ def fetch_expired_atm_option(index_name, start_date, end_date, option_type):
         }
         try:
             response = dhan_post("/charts/rollingoption", payload)
-        except Exception as exc:
-            safe_payload = {k: v for k, v in payload.items()}
-            raise RuntimeError(
-                f"{exc}\n\nRolling-option request parameters (no credentials): {safe_payload}"
-            ) from exc
+        except Exception as first_exc:
+            # Dhan's published OpenAPI schema lists interval as a string enum,
+            # while its official Python SDK serializes it as an integer.
+            # Retry only this type representation; do not silently change the
+            # requested expiry, strike, segment, or date range.
+            retry_payload = dict(payload)
+            retry_payload["interval"] = str(payload["interval"])
+            try:
+                response = dhan_post("/charts/rollingoption", retry_payload)
+            except Exception as second_exc:
+                safe_payload = dict(retry_payload)
+                raise RuntimeError(
+                    "Dhan rejected the rolling-options request using both documented "
+                    "interval representations (integer 1 and string '1'). "
+                    f"Integer attempt: {first_exc}. String attempt: {second_exc}. "
+                    f"Request parameters (no credentials): {safe_payload}. "
+                    "If this persists, verify the underlying security ID, option segment, "
+                    "weekly/monthly expiry availability, and Data API entitlement."
+                ) from second_exc
         rows.extend(_find_option_daily_rows(response))
 
     if not rows:
