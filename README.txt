@@ -19,3 +19,16 @@ Start command:
 ## Run locally
 `pip install -r requirements.txt`
 `streamlit run app.py`
+
+
+## Weekly total row
+A bold WEEKLY TOTAL strip is rendered directly below the editable daily table.
+It sums GAP UP / DOWN POINTS and DIFFERENCE. Non-additive values (index prices,
+ATM strikes, and daily option premiums) are intentionally left blank.
+
+
+## Single-table weekly total
+The WEEKLY TOTAL row is now the final row inside the same editable table.
+It displays the sum of GAP UP / DOWN POINTS and INDEX DIFFERENCE.
+Click Save to persist daily rows and refresh the total row. The summary row
+is excluded from saved daily records.

@@ -137,9 +137,37 @@ def render_index(name, all_data, path, options, key):
     )
 
     period_df = get_period_data(all_data, start)
-    edited = st.data_editor(
-        period_df,
-        key=f"{key}_editor_{start.isoformat()}",
+
+    # Keep the weekly total as the final row inside the SAME editable grid.
+    # The total is refreshed after Save; total-row values are never persisted
+    # as daily records.
+    daily_numeric = numeric(period_df)
+    total_row = {
+        "DAY": "WEEKLY TOTAL",
+        "Date": "",
+        "GAP UP / DOWN POINTS": daily_numeric["GAP UP / DOWN POINTS"].sum(min_count=1),
+        "INDEX OPEN": pd.NA,
+        "INDEX CLOSE": pd.NA,
+        "DIFFERENCE": daily_numeric["DIFFERENCE"].sum(min_count=1),
+        "ATM STRIKE PRICE": pd.NA,
+        "CALL Premium open Value": pd.NA,
+        "CALL Premium Closing Value": pd.NA,
+        "PUT Premium open Value": pd.NA,
+        "PUT Premium Closing Value": pd.NA,
+    }
+    editor_data = pd.concat(
+        [period_df, pd.DataFrame([total_row], columns=COLUMNS)],
+        ignore_index=True,
+    )
+
+    revision_key = f"{key}_editor_revision_{start.isoformat()}"
+    if revision_key not in st.session_state:
+        st.session_state[revision_key] = 0
+    editor_key = f"{key}_editor_{start.isoformat()}_{st.session_state[revision_key]}"
+
+    edited_with_total = st.data_editor(
+        editor_data,
+        key=editor_key,
         use_container_width=True,
         hide_index=True,
         num_rows="fixed",
@@ -158,58 +186,9 @@ def render_index(name, all_data, path, options, key):
         },
     )
 
+    # Exclude the displayed summary row from all daily calculations and storage.
+    edited = edited_with_total.iloc[:-1][COLUMNS].copy()
     calc = numeric(edited)
-
-    # Place a weekly total row immediately below the editable daily table,
-    # matching the user's marked location in the dashboard screenshot.
-    # Only additive measures are totalled; index prices and ATM strikes stay blank.
-    weekly_total_row = {
-        "DAY": "WEEKLY TOTAL",
-        "Date": "",
-        "GAP UP / DOWN POINTS": calc["GAP UP / DOWN POINTS"].sum(min_count=1),
-        "INDEX OPEN": pd.NA,
-        "INDEX CLOSE": pd.NA,
-        "DIFFERENCE": calc["DIFFERENCE"].sum(min_count=1),
-        "ATM STRIKE PRICE": pd.NA,
-        "CALL Premium open Value": pd.NA,
-        "CALL Premium Closing Value": pd.NA,
-        "PUT Premium open Value": pd.NA,
-        "PUT Premium Closing Value": pd.NA,
-    }
-    total_display = pd.DataFrame([weekly_total_row], columns=COLUMNS)
-    st.dataframe(
-        total_display.style.format({
-            c: fmt for c in [
-                "GAP UP / DOWN POINTS", "INDEX OPEN", "INDEX CLOSE",
-                "DIFFERENCE", "ATM STRIKE PRICE",
-                "CALL Premium open Value", "CALL Premium Closing Value",
-                "PUT Premium open Value", "PUT Premium Closing Value",
-            ]
-        }),
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    st.markdown("**Calculated movement — total row included**")
-    view_cols = [
-        "DAY", "Date", "GAP UP / DOWN POINTS", "DIFFERENCE",
-        "CALL Premium Change", "PUT Premium Change",
-    ]
-    view = calc[view_cols].copy()
-    total = {
-        "DAY": "TOTAL",
-        "Date": "",
-        "GAP UP / DOWN POINTS": calc["GAP UP / DOWN POINTS"].sum(min_count=1),
-        "DIFFERENCE": calc["DIFFERENCE"].sum(min_count=1),
-        "CALL Premium Change": calc["CALL Premium Change"].sum(min_count=1),
-        "PUT Premium Change": calc["PUT Premium Change"].sum(min_count=1),
-    }
-    view = pd.concat([view, pd.DataFrame([total])], ignore_index=True)
-    st.dataframe(
-        view.style.format({c: fmt for c in view_cols if c not in ["DAY", "Date"]}),
-        use_container_width=True,
-        hide_index=True,
-    )
 
     m1, m2, m3 = st.columns(3)
     valid_diff = calc["DIFFERENCE"].dropna()
@@ -223,7 +202,9 @@ def render_index(name, all_data, path, options, key):
     with left:
         if st.button(f"💾 Save {name} week", key=f"save_{key}_{start.isoformat()}"):
             save_period(all_data, edited, path)
+            st.session_state[revision_key] += 1
             st.success(f"{name} data saved for {selected}.")
+            st.rerun()
     with right:
         st.download_button(
             f"⬇️ Download {name} selected week CSV",
