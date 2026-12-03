@@ -159,6 +159,37 @@ def render_index(name, all_data, path, options, key):
     )
 
     calc = numeric(edited)
+
+    # Place a weekly total row immediately below the editable daily table,
+    # matching the user's marked location in the dashboard screenshot.
+    # Only additive measures are totalled; index prices and ATM strikes stay blank.
+    weekly_total_row = {
+        "DAY": "WEEKLY TOTAL",
+        "Date": "",
+        "GAP UP / DOWN POINTS": calc["GAP UP / DOWN POINTS"].sum(min_count=1),
+        "INDEX OPEN": pd.NA,
+        "INDEX CLOSE": pd.NA,
+        "DIFFERENCE": calc["DIFFERENCE"].sum(min_count=1),
+        "ATM STRIKE PRICE": pd.NA,
+        "CALL Premium open Value": pd.NA,
+        "CALL Premium Closing Value": pd.NA,
+        "PUT Premium open Value": pd.NA,
+        "PUT Premium Closing Value": pd.NA,
+    }
+    total_display = pd.DataFrame([weekly_total_row], columns=COLUMNS)
+    st.dataframe(
+        total_display.style.format({
+            c: fmt for c in [
+                "GAP UP / DOWN POINTS", "INDEX OPEN", "INDEX CLOSE",
+                "DIFFERENCE", "ATM STRIKE PRICE",
+                "CALL Premium open Value", "CALL Premium Closing Value",
+                "PUT Premium open Value", "PUT Premium Closing Value",
+            ]
+        }),
+        use_container_width=True,
+        hide_index=True,
+    )
+
     st.markdown("**Calculated movement — total row included**")
     view_cols = [
         "DAY", "Date", "GAP UP / DOWN POINTS", "DIFFERENCE",
