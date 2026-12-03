@@ -124,20 +124,45 @@ def save_period(all_data, edited, path):
 
 DHAN_BASE_URL = "https://api.dhan.co/v2"
 
+
+def _env_int(name, default):
+    raw = os.getenv(name, str(default)).strip()
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise RuntimeError(f"Environment variable {name} must be an integer; received {raw!r}.")
+
+
+def _index_config(prefix, defaults):
+    """Load each underlying and derivative mapping from Render environment variables."""
+    return {
+        "security_id": _env_int(f"{prefix}_SECURITY_ID", defaults["security_id"]),
+        "index_segment": os.getenv(f"{prefix}_INDEX_SEGMENT", defaults["index_segment"]).strip().upper(),
+        "option_segment": os.getenv(f"{prefix}_OPTIONS_SEGMENT", defaults["option_segment"]).strip().upper(),
+        "instrument": os.getenv(f"{prefix}_INSTRUMENT", "OPTIDX").strip().upper(),
+        "expiry_flag": os.getenv(f"{prefix}_EXPIRY_FLAG", "WEEK").strip().upper(),
+        "strike_step": _env_int(f"{prefix}_STRIKE_STEP", defaults["strike_step"]),
+    }
+
+
+# Defaults preserve the existing installation during migration. Set the matching
+# variables in Render to make the configuration explicit and editable without code.
 INDEX_CONFIG = {
-    "NIFTY 50": {
-        "security_id": 13,
-        "index_segment": "IDX_I",
-        "option_segment": "NSE_FNO",
-        "strike_step": 50,
-    },
-    "SENSEX": {
-        "security_id": 51,
-        "index_segment": "IDX_I",
-        "option_segment": "BSE_FNO",
-        "strike_step": 100,
-    },
+    "NIFTY 50": _index_config("NIFTY", {
+        "security_id": 13, "index_segment": "IDX_I", "option_segment": "NSE_FNO", "strike_step": 50,
+    }),
+    "BANKNIFTY": _index_config("BANKNIFTY", {
+        "security_id": 25, "index_segment": "IDX_I", "option_segment": "NSE_FNO", "strike_step": 100,
+    }),
+    "SENSEX": _index_config("SENSEX", {
+        "security_id": 51, "index_segment": "IDX_I", "option_segment": "BSE_FNO", "strike_step": 100,
+    }),
 }
+
+# Dhan's rolling expired-options endpoint supports at most 30 calendar days per
+# request and a rolling five-year history window. Keep these limits centralized.
+ROLLING_OPTIONS_MAX_DAYS = 30
+ROLLING_OPTIONS_HISTORY_YEARS = 5
 
 def dhan_headers():
     client_id = os.getenv("DHAN_CLIENT_ID", "").strip()
@@ -487,47 +512,63 @@ def _find_option_daily_rows(node):
             rows.extend(_find_option_daily_rows(value))
     return rows
 
+def _date_chunks(start_date, end_date, max_days=ROLLING_OPTIONS_MAX_DAYS):
+    """Yield [start, end-exclusive) chunks no longer than Dhan's 30-day limit."""
+    cursor = start_date
+    exclusive_end = end_date + timedelta(days=1)
+    while cursor < exclusive_end:
+        chunk_end = min(cursor + timedelta(days=max_days), exclusive_end)
+        yield cursor, chunk_end
+        cursor = chunk_end
+
+
 def fetch_expired_atm_option(index_name, start_date, end_date, option_type):
     cfg = INDEX_CONFIG[index_name]
-    payload = {
-        "exchangeSegment": cfg["option_segment"],
-        # Dhan API schema expects numeric interval and securityId values.
-        "interval": 1,
-        "securityId": int(cfg["security_id"]),
-        "instrument": "OPTIDX",
-        "expiryFlag": "WEEK",
-        # Expired-options endpoint: 1=near, 2=next, 3=far.
-        "expiryCode": 1,
-        "strike": "ATM",
-        "drvOptionType": option_type,
-        # Use the full documented field set to avoid schema/field validation ambiguity.
-        "requiredData": ["open", "high", "low", "close", "iv", "volume", "strike", "oi", "spot"],
-        "fromDate": start_date.isoformat(),
-        "toDate": (end_date + timedelta(days=1)).isoformat(),
-    }
-    try:
-        response = dhan_post("/charts/rollingoption", payload)
-    except Exception as exc:
-        # Show the non-secret request parameters to make any remaining
-        # Dhan validation issue diagnosable from the Render page.
-        safe_payload = {k: v for k, v in payload.items()}
-        raise RuntimeError(
-            f"{exc}\n\nRolling-option request parameters (no credentials): {safe_payload}"
-        ) from exc
-    rows = _find_option_daily_rows(response)
-    if not rows:
-        raise RuntimeError(
-            f"Dhan returned no historical {option_type} ATM option candles for {index_name}. "
-            "Expired-option history depends on Dhan's supported expiry/date range."
+    today = datetime.now(IST).date()
+    earliest_supported = today - timedelta(days=365 * ROLLING_OPTIONS_HISTORY_YEARS)
+    supported_start = max(start_date, earliest_supported)
+    supported_end = min(end_date, today)
+    if supported_start > supported_end:
+        return {}, (
+            f"{option_type} ATM premium history not requested: selected dates are outside "
+            f"Dhan's rolling {ROLLING_OPTIONS_HISTORY_YEARS}-year expired-options window."
         )
 
-    # The rolling-option endpoint returns intraday candles. Convert them to
-    # daily session open (first candle) and close (last candle).
+    rows = []
+    for chunk_start, chunk_end_exclusive in _date_chunks(supported_start, supported_end):
+        payload = {
+            "exchangeSegment": cfg["option_segment"],
+            "interval": "1",
+            "securityId": int(cfg["security_id"]),
+            "instrument": cfg["instrument"],
+            "expiryFlag": cfg["expiry_flag"],
+            # For /charts/rollingoption Dhan currently uses 1=near, 2=next, 3=far.
+            "expiryCode": 1,
+            "strike": "ATM",
+            "drvOptionType": option_type,
+            "requiredData": ["open", "close", "strike"],
+            "fromDate": chunk_start.isoformat(),
+            "toDate": chunk_end_exclusive.isoformat(),
+        }
+        try:
+            response = dhan_post("/charts/rollingoption", payload)
+        except Exception as exc:
+            safe_payload = {k: v for k, v in payload.items()}
+            raise RuntimeError(
+                f"{exc}\n\nRolling-option request parameters (no credentials): {safe_payload}"
+            ) from exc
+        rows.extend(_find_option_daily_rows(response))
+
+    if not rows:
+        return {}, f"Dhan returned no historical {option_type} ATM option candles for {index_name} in the requested dates."
+
+    # The endpoint returns minute candles. Convert to session open (first) and close (last).
     grouped = {}
     for row in rows:
         grouped.setdefault(row["date"], []).append(row)
     daily = {}
     for trading_date, candles in grouped.items():
+        candles = sorted(candles, key=lambda item: item["date"])
         daily[trading_date] = {
             "date": trading_date,
             "open": candles[0].get("open"),
@@ -537,7 +578,13 @@ def fetch_expired_atm_option(index_name, start_date, end_date, option_type):
                 pd.NA,
             ),
         }
-    return daily
+    warning = None
+    if start_date < earliest_supported or end_date > today:
+        warning = (
+            f"{option_type} option history was limited to {supported_start:%d-%b-%Y} "
+            f"through {supported_end:%d-%b-%Y} (Dhan supports up to five years and past dates only)."
+        )
+    return daily, warning
 
 def fetch_live_option_chain(index_name):
     cfg = INDEX_CONFIG[index_name]
@@ -578,8 +625,8 @@ def fetch_live_option_chain(index_name):
 
 def merge_dhan_historical(index_name, start_date, end_date, existing):
     index_rows = fetch_index_history(index_name, start_date, end_date)
-    call_rows = fetch_expired_atm_option(index_name, start_date, end_date, "CALL")
-    put_rows = fetch_expired_atm_option(index_name, start_date, end_date, "PUT")
+    call_rows, call_warning = fetch_expired_atm_option(index_name, start_date, end_date, "CALL")
+    put_rows, put_warning = fetch_expired_atm_option(index_name, start_date, end_date, "PUT")
 
     out = existing.copy()
     for i, row in out.iterrows():
@@ -606,7 +653,8 @@ def merge_dhan_historical(index_name, start_date, end_date, existing):
             out.at[i, "PUT Premium Closing Value"] = put["close"]
             if not pd.isna(put.get("strike")) and pd.isna(out.at[i, "ATM STRIKE PRICE"]):
                 out.at[i, "ATM STRIKE PRICE"] = put["strike"]
-    return out
+    warnings = [message for message in (call_warning, put_warning) if message]
+    return out, warnings
 
 def merge_dhan_live(index_name, existing):
     cfg = INDEX_CONFIG[index_name]
@@ -669,6 +717,10 @@ def render_index(name, all_data, path, options, key):
         f"Weekly cycle: {start:%A, %d %b %Y} to {end:%A, %d %b %Y} "
         " | Saturday and Sunday are excluded."
     )
+    notice_key = f"{key}_historical_fetch_notice"
+    if st.session_state.get(notice_key):
+        for notice in st.session_state.pop(notice_key):
+            st.warning(notice)
 
     period_df = get_period_data(all_data, start)
 
@@ -730,10 +782,11 @@ def render_index(name, all_data, path, options, key):
         if st.button(f"📥 Fetch historical data — {name}", key=f"hist_{key}_{start.isoformat()}"):
             try:
                 with st.spinner(f"Fetching {name} historical index and ATM option data from DhanHQ..."):
-                    fetched = merge_dhan_historical(name, start, end, edited)
+                    fetched, fetch_warnings = merge_dhan_historical(name, start, end, edited)
                     save_period(all_data, fetched, path)
                     st.session_state[revision_key] += 1
-                st.success("Historical data fetched and saved. The table will refresh.")
+                    st.session_state[f"{key}_historical_fetch_notice"] = fetch_warnings
+                st.success("Historical index data fetched and saved. The table will refresh.")
                 st.rerun()
             except Exception as exc:
                 st.error(str(exc))
@@ -794,6 +847,16 @@ sensex_options = period_options(weekday=4)  # Friday-to-Thursday cycle ends Thur
 
 nifty_all = load_all(NIFTY_FILE)
 sensex_all = load_all(SENSEX_FILE)
+
+with st.sidebar.expander("DhanHQ instrument configuration", expanded=False):
+    for display_name, cfg in INDEX_CONFIG.items():
+        st.markdown(f"**{display_name}**")
+        st.caption(
+            f"Security ID: {cfg['security_id']} · Index: {cfg['index_segment']} · "
+            f"Options: {cfg['option_segment']} · Instrument: {cfg['instrument']}"
+        )
+    st.caption("Override these mappings with Render Environment Variables. Confirm IDs against Dhan's current instrument master.")
+    st.caption("Rolling option history: up to 30 calendar days per API call and up to five years of history. Older periods are not sent to the rolling-options endpoint.")
 
 tab_n, tab_s, tab_summary, tab_predictor = st.tabs(["NIFTY 50", "SENSEX", "Combined Summary", "Next Day Predictor"])
 
