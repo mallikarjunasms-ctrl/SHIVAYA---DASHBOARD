@@ -443,6 +443,352 @@ def render_predictor_index(index_name, months):
         st.warning(f"Forecast unavailable: {exc}")
 
 
+def _find_option_daily_rows(node):
+    """Parse the rolling-option response, accepting Dhan's array or row layouts."""
+    rows = []
+    if isinstance(node, dict):
+        # Some responses return parallel arrays under data.
+        keys = {str(k).lower(): k for k in node.keys()}
+        date_key = next((keys[k] for k in ("timestamp", "date", "time") if k in keys), None)
+        open_key = keys.get("open")
+        close_key = keys.get("close")
+        if date_key and open_key and close_key:
+            dates, opens, closes = node[date_key], node[open_key], node[close_key]
+            if isinstance(dates, list) and isinstance(opens, list) and isinstance(closes, list):
+                for i in range(min(len(dates), len(opens), len(closes))):
+                    dt = _to_trading_date(dates[i])
+                    if dt:
+                        strike_values = node.get(keys.get("strike"), [])
+                        rows.append({
+                            "date": dt,
+                            "open": pd.to_numeric(opens[i], errors="coerce"),
+                            "close": pd.to_numeric(closes[i], errors="coerce"),
+                            "strike": pd.to_numeric(strike_values[i], errors="coerce")
+                                if isinstance(strike_values, list) and i < len(strike_values) else pd.NA,
+                        })
+                if rows:
+                    return rows
+        # Row-oriented response.
+        if any(k in keys for k in ("date", "timestamp", "time")) and open_key and close_key:
+            raw_date = node.get(date_key)
+            dt = _to_trading_date(raw_date)
+            if dt:
+                rows.append({
+                    "date": dt,
+                    "open": pd.to_numeric(node[open_key], errors="coerce"),
+                    "close": pd.to_numeric(node[close_key], errors="coerce"),
+                    "strike": pd.to_numeric(node.get(keys.get("strike")), errors="coerce"),
+                })
+                return rows
+        for value in node.values():
+            rows.extend(_find_option_daily_rows(value))
+    elif isinstance(node, list):
+        for value in node:
+            rows.extend(_find_option_daily_rows(value))
+    return rows
+
+def fetch_expired_atm_option(index_name, start_date, end_date, option_type):
+    cfg = INDEX_CONFIG[index_name]
+    payload = {
+        "exchangeSegment": cfg["option_segment"],
+        # Dhan API schema expects numeric interval and securityId values.
+        "interval": 1,
+        "securityId": int(cfg["security_id"]),
+        "instrument": "OPTIDX",
+        "expiryFlag": "WEEK",
+        # Expired-options endpoint: 1=near, 2=next, 3=far.
+        "expiryCode": 1,
+        "strike": "ATM",
+        "drvOptionType": option_type,
+        # Use the full documented field set to avoid schema/field validation ambiguity.
+        "requiredData": ["open", "high", "low", "close", "iv", "volume", "strike", "oi", "spot"],
+        "fromDate": start_date.isoformat(),
+        "toDate": (end_date + timedelta(days=1)).isoformat(),
+    }
+    try:
+        response = dhan_post("/charts/rollingoption", payload)
+    except Exception as exc:
+        # Show the non-secret request parameters to make any remaining
+        # Dhan validation issue diagnosable from the Render page.
+        safe_payload = {k: v for k, v in payload.items()}
+        raise RuntimeError(
+            f"{exc}\n\nRolling-option request parameters (no credentials): {safe_payload}"
+        ) from exc
+    rows = _find_option_daily_rows(response)
+    if not rows:
+        raise RuntimeError(
+            f"Dhan returned no historical {option_type} ATM option candles for {index_name}. "
+            "Expired-option history depends on Dhan's supported expiry/date range."
+        )
+
+    # The rolling-option endpoint returns intraday candles. Convert them to
+    # daily session open (first candle) and close (last candle).
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row["date"], []).append(row)
+    daily = {}
+    for trading_date, candles in grouped.items():
+        daily[trading_date] = {
+            "date": trading_date,
+            "open": candles[0].get("open"),
+            "close": candles[-1].get("close"),
+            "strike": next(
+                (c.get("strike") for c in candles if not pd.isna(c.get("strike"))),
+                pd.NA,
+            ),
+        }
+    return daily
+
+def fetch_live_option_chain(index_name):
+    cfg = INDEX_CONFIG[index_name]
+    base_payload = {
+        "UnderlyingScrip": cfg["security_id"],
+        "UnderlyingSeg": cfg["index_segment"],
+    }
+    expiry_response = dhan_post("/optionchain/expirylist", base_payload)
+    expiry_data = expiry_response.get("data", []) if isinstance(expiry_response, dict) else []
+    if not expiry_data:
+        raise RuntimeError(f"Dhan did not return an option expiry for {index_name}.")
+    expiry = sorted(str(x) for x in expiry_data)[0]
+
+    # Dhan documents a 3-second interval between unique option-chain requests.
+    time.sleep(3.1)
+    chain_response = dhan_post(
+        "/optionchain",
+        {**base_payload, "Expiry": expiry},
+    )
+    data = chain_response.get("data", {}) if isinstance(chain_response, dict) else {}
+    spot = pd.to_numeric(data.get("last_price"), errors="coerce")
+    option_map = data.get("oc", {})
+    if pd.isna(spot) or not option_map:
+        raise RuntimeError(f"Dhan option chain response was incomplete for {index_name}.")
+
+    strike_key = min(option_map.keys(), key=lambda k: abs(float(k) - float(spot)))
+    atm_strike = float(strike_key)
+    atm = option_map[strike_key]
+    ce = atm.get("ce", {}) or {}
+    pe = atm.get("pe", {}) or {}
+    return {
+        "expiry": expiry,
+        "spot": float(spot),
+        "strike": atm_strike,
+        "call_ltp": pd.to_numeric(ce.get("last_price"), errors="coerce"),
+        "put_ltp": pd.to_numeric(pe.get("last_price"), errors="coerce"),
+    }
+
+def merge_dhan_historical(index_name, start_date, end_date, existing):
+    index_rows = fetch_index_history(index_name, start_date, end_date)
+    call_rows = fetch_expired_atm_option(index_name, start_date, end_date, "CALL")
+    put_rows = fetch_expired_atm_option(index_name, start_date, end_date, "PUT")
+
+    out = existing.copy()
+    for i, row in out.iterrows():
+        dt = datetime.strptime(row["Date"], "%d-%m-%Y").date().isoformat()
+        idx = index_rows.get(dt)
+        call = call_rows.get(dt)
+        put = put_rows.get(dt)
+
+        if idx:
+            out.at[i, "INDEX OPEN"] = idx["open"]
+            out.at[i, "INDEX CLOSE"] = idx["close"]
+            # Previous trading session close is used as the gap reference.
+            prior_dates = [d for d in index_rows.keys() if d < dt]
+            if prior_dates:
+                prev_close = index_rows[max(prior_dates)]["close"]
+                out.at[i, "GAP UP / DOWN POINTS"] = idx["open"] - prev_close
+        if call:
+            out.at[i, "CALL Premium open Value"] = call["open"]
+            out.at[i, "CALL Premium Closing Value"] = call["close"]
+            if not pd.isna(call.get("strike")):
+                out.at[i, "ATM STRIKE PRICE"] = call["strike"]
+        if put:
+            out.at[i, "PUT Premium open Value"] = put["open"]
+            out.at[i, "PUT Premium Closing Value"] = put["close"]
+            if not pd.isna(put.get("strike")) and pd.isna(out.at[i, "ATM STRIKE PRICE"]):
+                out.at[i, "ATM STRIKE PRICE"] = put["strike"]
+    return out
+
+def merge_dhan_live(index_name, existing):
+    cfg = INDEX_CONFIG[index_name]
+    quote_response = dhan_post(
+        "/marketfeed/ohlc",
+        {cfg["index_segment"]: [cfg["security_id"]]},
+    )
+    quote_root = quote_response.get("data", {}).get(cfg["index_segment"], {})
+    quote = quote_root.get(str(cfg["security_id"]), {})
+    ohlc = quote.get("ohlc", {}) or {}
+    live_price = pd.to_numeric(quote.get("last_price"), errors="coerce")
+    live_open = pd.to_numeric(ohlc.get("open"), errors="coerce")
+    if pd.isna(live_price) or pd.isna(live_open):
+        raise RuntimeError(f"Dhan live index quote was incomplete for {index_name}.")
+
+    chain = fetch_live_option_chain(index_name)
+    today = date.today()
+    today_text = today.strftime("%d-%m-%Y")
+    out = existing.copy()
+    matches = out.index[out["Date"] == today_text].tolist()
+    if not matches:
+        raise RuntimeError(
+            f"Today ({today_text}) is not part of the selected weekly period. "
+            "Select the current weekly period to add live values."
+        )
+    i = matches[0]
+    out.at[i, "INDEX OPEN"] = live_open
+    out.at[i, "INDEX CLOSE"] = live_price  # live LTP until official close is available
+    out.at[i, "ATM STRIKE PRICE"] = chain["strike"]
+    out.at[i, "CALL Premium open Value"] = pd.NA
+    out.at[i, "CALL Premium Closing Value"] = chain["call_ltp"]
+    out.at[i, "PUT Premium open Value"] = pd.NA
+    out.at[i, "PUT Premium Closing Value"] = chain["put_ltp"]
+
+    # Live gap reference: latest prior daily close from Dhan.
+    hist = fetch_index_history(index_name, today - timedelta(days=12), today)
+    prior_dates = [d for d in hist.keys() if d < today.isoformat()]
+    if prior_dates:
+        out.at[i, "GAP UP / DOWN POINTS"] = live_open - hist[max(prior_dates)]["close"]
+    return out, chain
+
+
+def render_index(name, all_data, path, options, key):
+    labels = [x[0] for x in options]
+    cycle_weekday = 2 if name == "NIFTY 50" else 4
+    default_start = current_period_start(cycle_weekday)
+    default_label = next(
+        (label for label, start in options if start == default_start),
+        labels[-1],
+    )
+    selected = st.selectbox(
+        f"Select {name} weekly period",
+        labels,
+        index=labels.index(default_label),
+        key=f"{key}_week_lov",
+    )
+    start = dict(options)[selected]
+    end = start + timedelta(days=6)
+    st.caption(
+        f"Weekly cycle: {start:%A, %d %b %Y} to {end:%A, %d %b %Y} "
+        " | Saturday and Sunday are excluded."
+    )
+
+    period_df = get_period_data(all_data, start)
+
+    # Keep the weekly total as the final row inside the SAME editable grid.
+    # The total is refreshed after Save; total-row values are never persisted
+    # as daily records.
+    daily_numeric = numeric(period_df)
+    total_row = {
+        "DAY": "WEEKLY TOTAL",
+        "Date": "",
+        "GAP UP / DOWN POINTS": daily_numeric["GAP UP / DOWN POINTS"].sum(min_count=1),
+        "INDEX OPEN": pd.NA,
+        "INDEX CLOSE": pd.NA,
+        "DIFFERENCE": daily_numeric["DIFFERENCE"].sum(min_count=1),
+        "ATM STRIKE PRICE": pd.NA,
+        "CALL Premium open Value": pd.NA,
+        "CALL Premium Closing Value": pd.NA,
+        "PUT Premium open Value": pd.NA,
+        "PUT Premium Closing Value": pd.NA,
+    }
+    editor_data = pd.concat(
+        [period_df, pd.DataFrame([total_row], columns=COLUMNS)],
+        ignore_index=True,
+    )
+
+    revision_key = f"{key}_editor_revision_{start.isoformat()}"
+    if revision_key not in st.session_state:
+        st.session_state[revision_key] = 0
+    editor_key = f"{key}_editor_{start.isoformat()}_{st.session_state[revision_key]}"
+
+    edited_with_total = st.data_editor(
+        editor_data,
+        key=editor_key,
+        use_container_width=True,
+        hide_index=True,
+        num_rows="fixed",
+        column_config={
+            "DAY": st.column_config.TextColumn(disabled=True, width="small"),
+            "Date": st.column_config.TextColumn(disabled=True, width="small"),
+            "GAP UP / DOWN POINTS": st.column_config.NumberColumn(format="%.2f", help="Positive = gap up; negative = gap down."),
+            "INDEX OPEN": st.column_config.NumberColumn(format="%.2f"),
+            "INDEX CLOSE": st.column_config.NumberColumn(format="%.2f"),
+            "DIFFERENCE": st.column_config.NumberColumn(disabled=True, format="%.2f"),
+            "ATM STRIKE PRICE": st.column_config.NumberColumn(format="%d"),
+            "CALL Premium open Value": st.column_config.NumberColumn(format="%.2f"),
+            "CALL Premium Closing Value": st.column_config.NumberColumn(format="%.2f"),
+            "PUT Premium open Value": st.column_config.NumberColumn(format="%.2f"),
+            "PUT Premium Closing Value": st.column_config.NumberColumn(format="%.2f"),
+        },
+    )
+
+    # Exclude the displayed summary row from all daily calculations and storage.
+    edited = edited_with_total.iloc[:-1][COLUMNS].copy()
+    calc = numeric(edited)
+
+    st.markdown("**DhanHQ data controls**")
+    fetch_hist_col, fetch_live_col = st.columns(2)
+    with fetch_hist_col:
+        if st.button(f"📥 Fetch historical data — {name}", key=f"hist_{key}_{start.isoformat()}"):
+            try:
+                with st.spinner(f"Fetching {name} historical index and ATM option data from DhanHQ..."):
+                    fetched = merge_dhan_historical(name, start, end, edited)
+                    save_period(all_data, fetched, path)
+                    st.session_state[revision_key] += 1
+                st.success("Historical data fetched and saved. The table will refresh.")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+    with fetch_live_col:
+        if st.button(f"🔴 Fetch live snapshot — {name}", key=f"live_{key}_{start.isoformat()}"):
+            try:
+                with st.spinner(f"Fetching {name} live index and ATM option-chain data from DhanHQ..."):
+                    fetched, live_chain = merge_dhan_live(name, edited)
+                    save_period(all_data, fetched, path)
+                    st.session_state[revision_key] += 1
+                st.success(
+                    f"Live snapshot saved. ATM {live_chain['strike']:.0f}, "
+                    f"expiry {live_chain['expiry']}. Index close field shows live LTP until market close."
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+
+    calc = numeric(edited)
+
+    m1, m2, m3 = st.columns(3)
+    valid_diff = calc["DIFFERENCE"].dropna()
+    valid_call = calc["CALL Premium Change"].dropna()
+    valid_put = calc["PUT Premium Change"].dropna()
+    m1.metric("Weekly index movement", fmt(valid_diff.sum()) if len(valid_diff) else "—")
+    m2.metric("Weekly CALL premium change", fmt(valid_call.sum()) if len(valid_call) else "—")
+    m3.metric("Weekly PUT premium change", fmt(valid_put.sum()) if len(valid_put) else "—")
+
+    left, right = st.columns(2)
+    with left:
+        if st.button(f"💾 Save {name} week", key=f"save_{key}_{start.isoformat()}"):
+            save_period(all_data, edited, path)
+            st.session_state[revision_key] += 1
+            st.success(f"{name} data saved for {selected}.")
+            st.rerun()
+    with right:
+        st.download_button(
+            f"⬇️ Download {name} selected week CSV",
+            edited[COLUMNS].to_csv(index=False).encode("utf-8"),
+            file_name=f"{key}_{start:%Y%m%d}_weekly.csv",
+            mime="text/csv",
+            key=f"download_{key}_{start.isoformat()}",
+        )
+
+    chart = calc[["Date", "INDEX OPEN", "INDEX CLOSE"]].dropna(
+        subset=["INDEX OPEN", "INDEX CLOSE"]
+    )
+    st.markdown("**Open vs Close chart**")
+    if not chart.empty:
+        st.line_chart(chart.set_index("Date"), use_container_width=True)
+    else:
+        st.info("Enter opening and closing values to display the chart.")
+
+    return edited, calc, selected
+
 sensex_options = period_options(weekday=4)
 
 nifty_all = load_all(NIFTY_FILE)
