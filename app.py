@@ -289,19 +289,28 @@ def fetch_expired_atm_option(index_name, start_date, end_date, option_type):
     payload = {
         "exchangeSegment": cfg["option_segment"],
         "interval": "1",
-        "securityId": cfg["security_id"],
+        # Dhan's API examples specify the underlying securityId as a string.
+        "securityId": str(cfg["security_id"]),
         "instrument": "OPTIDX",
         "expiryFlag": "WEEK",
-        # Expired-options endpoint uses 1=near, 2=next, 3=far.
-        # 0 is rejected by Dhan with DH-905 ("expiryCode is required").
+        # Expired-options endpoint: 1=near, 2=next, 3=far.
         "expiryCode": 1,
         "strike": "ATM",
         "drvOptionType": option_type,
-        "requiredData": ["open", "close", "strike", "spot"],
+        # Use the full documented field set to avoid schema/field validation ambiguity.
+        "requiredData": ["open", "high", "low", "close", "iv", "volume", "strike", "oi", "spot"],
         "fromDate": start_date.isoformat(),
         "toDate": (end_date + timedelta(days=1)).isoformat(),
     }
-    response = dhan_post("/charts/rollingoption", payload)
+    try:
+        response = dhan_post("/charts/rollingoption", payload)
+    except Exception as exc:
+        # Show the non-secret request parameters to make any remaining
+        # Dhan validation issue diagnosable from the Render page.
+        safe_payload = {k: v for k, v in payload.items()}
+        raise RuntimeError(
+            f"{exc}\n\nRolling-option request parameters (no credentials): {safe_payload}"
+        ) from exc
     rows = _find_option_daily_rows(response)
     if not rows:
         raise RuntimeError(

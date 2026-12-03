@@ -46,3 +46,11 @@ The expired-options endpoint now sends expiryCode=1 (near expiry).
 Dhan's expired-options API uses expiryCode 1=near, 2=next, 3=far;
 0 is rejected as missing. The daily index historical endpoint keeps
 its separate expiryCode=0 setting where applicable.
+
+
+## DH-905 rolling-option validation diagnostics
+The rolling-option request now sends `securityId` as a string, uses the full
+documented `requiredData` field list, and retains `interval="1"`,
+`expiryFlag="WEEK"`, and `expiryCode=1` (near expiry). If Dhan rejects the
+request, the UI displays the non-secret request parameters alongside the API
+error for diagnosis. Credentials are never included in the diagnostic output.
