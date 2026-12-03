@@ -536,23 +536,33 @@ def fetch_expired_atm_option(index_name, start_date, end_date, option_type):
 
     rows = []
     for chunk_start, chunk_end_exclusive in _date_chunks(supported_start, supported_end):
-        payload = {
-            "exchangeSegment": cfg["option_segment"],
-            # Match the official DhanHQ Python SDK payload type (integer).
-            # Some API schema mirrors describe this as a string enum; if Dhan
-            # rejects the integer form, retry once using the string form below.
-            "interval": 1,
-            "securityId": int(cfg["security_id"]),
-            "instrument": cfg["instrument"],
-            "expiryFlag": cfg["expiry_flag"],
-            # For /charts/rollingoption Dhan currently uses 1=near, 2=next, 3=far.
-            "expiryCode": 1,
-            "strike": "ATM",
-            "drvOptionType": option_type,
-            "requiredData": ["open", "close", "strike"],
-            "fromDate": chunk_start.isoformat(),
-            "toDate": chunk_end_exclusive.isoformat(),
-        }
+
+payload = {
+    "exchangeSegment": cfg["option_segment"],
+    "interval": 1,
+    "securityId": str(cfg["security_id"]),
+    "instrument": cfg["instrument"],
+    "expiryFlag": cfg["expiry_flag"],
+    "expiryCode": 1,
+    "strike": "ATM",
+    "drvOptionType": option_type,
+    "requiredData": [
+        "open",
+        "high",
+        "low",
+        "close",
+        "iv",
+        "volume",
+        "strike",
+        "oi",
+        "spot"
+    ],
+    "fromDate": chunk_start.isoformat(),
+    "toDate": (chunk_end_exclusive - timedelta(days=1)).isoformat(),
+}
+
+response = dhan_post("/charts/rollingoption", payload)
+rows.extend(_find_option_daily_rows(response))
         try:
             response = dhan_post("/charts/rollingoption", payload)
         except Exception as first_exc:
