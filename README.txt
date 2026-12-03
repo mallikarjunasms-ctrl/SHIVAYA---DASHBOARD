@@ -1,56 +1,64 @@
-# SHIVAYA NIFTY & SENSEX Weekly Dashboard — DhanHQ
+SHIVAYA — NIFTY & SENSEX WEEKLY DASHBOARD + NEXT DAY CLOSING PREDICTOR
 
-## Render build settings
+RENDER BUILD SETTINGS
 Build command:
-`pip install -r requirements.txt`
-
+  pip install -r requirements.txt
 Start command:
-`streamlit run app.py --server.port $PORT --server.address 0.0.0.0`
+  streamlit run app.py --server.port $PORT --server.address 0.0.0.0
 
-## Render Environment Variables
-Add these in Render → SHIVAYA service → Environment:
-- `DHAN_CLIENT_ID` = your Dhan Client ID
-- `DHAN_ACCESS_TOKEN` = your current Dhan access token
-
+RENDER ENVIRONMENT VARIABLES
+- DHAN_CLIENT_ID = your Dhan Client ID
+- DHAN_ACCESS_TOKEN = your current Dhan access token
 Never commit credentials to GitHub or paste them into chat.
 
-## Weekly cycles
-- NIFTY 50: Wednesday to Tuesday.
-- SENSEX: Friday to Thursday.
-- Saturday and Sunday are excluded.
-- Historical weekly LOV spans 2015–2035.
+EXISTING WEEKLY DASHBOARD — RETAINED
+- NIFTY 50 weekly cycle: Wednesday to Tuesday.
+- SENSEX weekly cycle: Friday to Thursday.
+- Saturday and Sunday excluded.
+- Historical/future weekly date LOVs retained.
+- Original 11-column daily table and weekly total row retained.
+- Local CSV persistence and combined summary retained.
 
-## DhanHQ integration
-- Historical index daily OHLC: `/charts/historical`
-- Historical rolling ATM option candles: `/charts/rollingoption`
-- Live index quote: `/marketfeed/ohlc`
-- Live ATM CE/PE premiums: `/optionchain/expirylist` and `/optionchain`
+NEW TAB: SHIVAYA NEXT DAY CLOSING PREDICTOR
+- Forecasts NIFTY 50 and SENSEX separately.
+- Outputs Bullish / Bearish / Sideways, estimated next-session close, estimated move,
+  and a historical-error-based upper/lower range.
+- Fetches daily index OHLCV from DhanHQ /charts/historical.
+- Fetches the live index OHLC/LTP snapshot from /marketfeed/ohlc.
+- During 09:15–15:30 IST on weekdays, a valid live candle is included as provisional.
+  Outside that session window, the model uses the latest completed daily candle.
+- Saves predictor history separately under dashboard_data/predictor_history/.
+- Lookback choices: 6, 12 or 24 months (12 months is the default).
+- Walk-forward backtest uses expanding training windows; no random shuffle or future
+  candle leakage is used. Reports directional accuracy, MAE, RMSE, mean error,
+  80th percentile absolute error and recent prediction-vs-actual rows.
 
-Click **Fetch historical data** for the selected week. Click **Fetch live snapshot** while viewing the current weekly cycle. Live index close is populated with the current LTP until the official close is available; live option open values are left blank because the option-chain endpoint supplies current LTP, not the session's opening premium.
+MODEL DETAILS / INTERPRETATION
+- Regularized linear regression with lagged returns, opening gap, intraday return,
+  daily range, close location, EMA distance, RSI, volatility, ATR and volume change.
+- The next close estimate is the latest close multiplied by the predicted next-session
+  return. Direction uses a volatility-aware dead zone to avoid calling tiny moves a trend.
+- The upper/lower range is based on the 80th percentile of historical walk-forward
+  absolute close errors. It is an empirical guide, not a guaranteed 80% probability band.
+- Directional accuracy is a historical backtest statistic, not a calibrated probability
+  that the next forecast will be correct. Re-check after new data and regime changes.
+- No orders are placed. Forecasts are research estimates, not investment advice.
 
-## Important limitations and checks
-- Dhan Data API subscription is required for historical/real-time data endpoints.
-- Dhan access tokens are time-limited; refresh the Render environment variable when Dhan expires the token.
-- Dhan expired-option history has a bounded historical window. Older weekly dates may not have option-premium data even if the index daily history exists.
-- The rolling-option API uses the ATM-relative contract (`strike: ATM`) and weekly expiry (`expiryFlag: WEEK`, `expiryCode: 0`). Validate the returned expiry/strike against the intended historical weekly contract before using the figures.
-- Index IDs are configured as NIFTY 50 = 13 and SENSEX = 51, both on `IDX_I`; verify these IDs in your Dhan scrip master/account before production use.
-- The application reports API errors in the relevant index tab. No credentials are embedded in source code.
+DHANHQ DATA NOTES
+- Index security IDs are configured as NIFTY 50 = 13 and SENSEX = 51, segment IDX_I.
+  Verify these IDs in the current Dhan instrument master/account before production use.
+- Dhan Data API subscription and a valid, unexpired access token are required.
+- The existing weekly table's historical rolling-option premium endpoint remains separate
+  from this predictor. The predictor does not require option-chain history to forecast
+  the underlying index close.
+- If Dhan rejects a request, the index panel shows the API error. The code never prints
+  credentials or embeds tokens.
 
-## Run locally
-`pip install -r requirements.txt`
-`streamlit run app.py`
+RUN LOCALLY
+  pip install -r requirements.txt
+  streamlit run app.py
 
-
-## Fix for Dhan DH-905 on /charts/rollingoption
-The expired-options endpoint now sends expiryCode=1 (near expiry).
-Dhan's expired-options API uses expiryCode 1=near, 2=next, 3=far;
-0 is rejected as missing. The daily index historical endpoint keeps
-its separate expiryCode=0 setting where applicable.
-
-
-## DH-905 rolling-option validation diagnostics
-The rolling-option request now sends `securityId` as a string, uses the full
-documented `requiredData` field list, and retains `interval="1"`,
-`expiryFlag="WEEK"`, and `expiryCode=1` (near expiry). If Dhan rejects the
-request, the UI displays the non-secret request parameters alongside the API
-error for diagnosis. Credentials are never included in the diagnostic output.
+PERSISTENCE
+The app stores editable weekly data and predictor OHLCV CSV files in dashboard_data/.
+On Render, local filesystem persistence may be ephemeral unless a persistent disk is
+configured. Back up CSVs or use persistent storage if the deployment must retain them.

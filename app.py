@@ -1,10 +1,13 @@
 import streamlit as st
 import pandas as pd
 from pathlib import Path
-from datetime import date, timedelta, datetime
+from datetime import date, timedelta, datetime, time as clock_time
+from zoneinfo import ZoneInfo
 import os
 import time
 import requests
+import numpy as np
+from predictor_engine import forecast_next_close
 
 st.set_page_config(
     page_title="NIFTY & SENSEX Weekly Dashboard",
@@ -240,6 +243,146 @@ def fetch_index_history(index_name, start_date, end_date):
         )
     return {row["date"]: row for row in rows}
 
+
+PREDICTOR_DIR = DATA_DIR / "predictor_history"
+PREDICTOR_DIR.mkdir(exist_ok=True)
+IST = ZoneInfo("Asia/Kolkata")
+
+def _extract_predictor_candles(node):
+    """Parse Dhan daily OHLCV parallel arrays, including nested data payloads."""
+    if isinstance(node, dict):
+        keys = {str(k).lower(): k for k in node}
+        tkey = next((keys[k] for k in ("timestamp", "start_time", "time", "datetime") if k in keys), None)
+        okey, hkey, lkey, ckey = (keys.get(k) for k in ("open", "high", "low", "close"))
+        if tkey and okey and hkey and lkey and ckey:
+            arrays = [node.get(tkey), node.get(okey), node.get(hkey), node.get(lkey), node.get(ckey)]
+            if all(isinstance(x, list) for x in arrays):
+                vkey = keys.get("volume")
+                volumes = node.get(vkey, []) if vkey else []
+                rows = []
+                n = min(map(len, arrays))
+                for i in range(n):
+                    dt = _to_trading_date(arrays[0][i])
+                    if not dt:
+                        continue
+                    rows.append({
+                        "date": dt, "open": pd.to_numeric(arrays[1][i], errors="coerce"),
+                        "high": pd.to_numeric(arrays[2][i], errors="coerce"),
+                        "low": pd.to_numeric(arrays[3][i], errors="coerce"),
+                        "close": pd.to_numeric(arrays[4][i], errors="coerce"),
+                        "volume": pd.to_numeric(volumes[i], errors="coerce") if isinstance(volumes, list) and i < len(volumes) else np.nan,
+                    })
+                if rows:
+                    return rows
+        for value in node.values():
+            rows = _extract_predictor_candles(value)
+            if rows:
+                return rows
+    elif isinstance(node, list):
+        for value in node:
+            rows = _extract_predictor_candles(value)
+            if rows:
+                return rows
+    return []
+
+def fetch_predictor_history(index_name, months=12):
+    cfg = INDEX_CONFIG[index_name]
+    end = datetime.now(IST).date()
+    start = end - timedelta(days=int(months * 31))
+    payload = {
+        "securityId": str(cfg["security_id"]), "exchangeSegment": cfg["index_segment"],
+        "instrument": "INDEX", "expiryCode": 0, "oi": False,
+        "fromDate": start.isoformat(), "toDate": (end + timedelta(days=1)).isoformat(),
+    }
+    response = dhan_post("/charts/historical", payload)
+    rows = _extract_predictor_candles(response)
+    if not rows:
+        raise RuntimeError(f"Dhan returned no daily OHLCV candles for {index_name}. Check credentials, Data API access and index mapping.")
+    df = pd.DataFrame(rows).drop_duplicates("date", keep="last")
+    df["date"] = pd.to_datetime(df["date"])
+    df = df.set_index("date").sort_index()
+    return df
+
+def fetch_predictor_live_candle(index_name):
+    cfg = INDEX_CONFIG[index_name]
+    response = dhan_post("/marketfeed/ohlc", {cfg["index_segment"]: [int(cfg["security_id"])]})
+    root = (response.get("data") or {}).get(cfg["index_segment"], {})
+    quote = root.get(str(cfg["security_id"]), {}) or {}
+    ohlc = quote.get("ohlc", {}) or {}
+    ltp = pd.to_numeric(quote.get("last_price"), errors="coerce")
+    op = pd.to_numeric(ohlc.get("open"), errors="coerce")
+    hi = pd.to_numeric(ohlc.get("high"), errors="coerce")
+    lo = pd.to_numeric(ohlc.get("low"), errors="coerce")
+    if any(pd.isna(x) for x in (ltp, op, hi, lo)):
+        raise RuntimeError(f"Dhan live OHLC quote was incomplete for {index_name}.")
+    now = datetime.now(IST)
+    # Only inject an in-progress candle during the exchange session. Outside
+    # session hours, Dhan's last_price can be stale and must not be relabelled as today.
+    if now.weekday() >= 5 or not (clock_time(9, 15) <= now.time() <= clock_time(15, 30)):
+        return None, float(ltp), "Outside regular session; using the latest completed daily candle."
+    return {"date": pd.Timestamp(now.date()), "open": float(op), "high": float(hi),
+            "low": float(lo), "close": float(ltp), "volume": np.nan}, float(ltp), "Live intraday candle included; forecast is provisional until market close."
+
+def load_predictor_csv(index_name):
+    path = PREDICTOR_DIR / ("nifty.csv" if index_name == "NIFTY 50" else "sensex.csv")
+    if not path.exists():
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(path, parse_dates=["date"]).set_index("date").sort_index()
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+def save_predictor_csv(index_name, df):
+    path = PREDICTOR_DIR / ("nifty.csv" if index_name == "NIFTY 50" else "sensex.csv")
+    out = df.copy()
+    out.index.name = "date"
+    out.reset_index().to_csv(path, index=False)
+
+def render_predictor_index(index_name, months):
+    history = load_predictor_csv(index_name)
+    st.markdown(f"**{index_name}**")
+    if history.empty:
+        st.info("No predictor history saved yet. Fetch DhanHQ history to initialize this index.")
+        return
+    try:
+        result = forecast_next_close(history)
+        status = st.info if result["direction"] == "SIDEWAYS" else st.success if result["direction"] == "BULLISH" else st.warning
+        status(f"{result['direction']} · As of {result['as_of']} · Forecast return {result['predicted_return_pct']:+.3f}%")
+        forecast_table = pd.DataFrame([
+            {"Metric": "Last available close", "Value": fmt(result["base_close"])},
+            {"Metric": "Expected next close", "Value": fmt(result["predicted_close"])},
+            {"Metric": "Expected lower range (80% empirical error band)", "Value": fmt(result["lower_range"])},
+            {"Metric": "Expected upper range (80% empirical error band)", "Value": fmt(result["upper_range"])},
+            {"Metric": "Model direction", "Value": result["direction"]},
+            {"Metric": "Estimated move", "Value": f"{result['predicted_return_pct']:+.3f}%"},
+        ])
+        st.dataframe(forecast_table, use_container_width=True, hide_index=True)
+        metrics = result["metrics"]
+        if metrics.get("samples", 0):
+            metric_table = pd.DataFrame([
+                {"Backtest measure": "Walk-forward forecasts", "Result": metrics["samples"]},
+                {"Backtest measure": "Directional accuracy", "Result": f"{metrics['directional_accuracy']:.1f}%"},
+                {"Backtest measure": "Mean absolute close error", "Result": fmt(metrics["mae"])},
+                {"Backtest measure": "Root mean squared close error", "Result": fmt(metrics["rmse"])},
+                {"Backtest measure": "Mean signed error (forecast − actual)", "Result": fmt(metrics["mean_error"])},
+                {"Backtest measure": "80th percentile absolute error", "Result": fmt(metrics["residual_abs_q80"])},
+            ])
+            st.dataframe(metric_table, use_container_width=True, hide_index=True)
+            st.caption("Backtest uses expanding-window walk-forward predictions. Accuracy is historical and is not a probability that tomorrow's forecast will be correct.")
+            hist = result["backtest"].copy().tail(20)
+            if not hist.empty:
+                hist["date"] = pd.to_datetime(hist["date"]).dt.strftime("%d-%b-%Y")
+                hist = hist.rename(columns={"date": "Forecast origin", "predicted_close": "Predicted close", "actual_close": "Actual next close", "predicted_return_pct": "Predicted move %", "actual_return_pct": "Actual move %", "direction_correct": "Direction correct", "absolute_error": "Absolute error"})
+                st.markdown("**Recent walk-forward backtest results (last 20)**")
+                st.dataframe(hist[["Forecast origin", "Predicted close", "Actual next close", "Predicted move %", "Actual move %", "Direction correct", "Absolute error"]], use_container_width=True, hide_index=True)
+        else:
+            st.info(metrics.get("message", "Not enough backtest samples yet."))
+        st.caption(f"Saved daily candles: {len(history)} · Data through {pd.Timestamp(history.index.max()).date()} · History window selected at fetch: {months} months")
+    except Exception as exc:
+        st.warning(f"Predictor needs more valid history or could not calculate: {exc}")
+
+
 def _find_option_daily_rows(node):
     """Parse the rolling-option response, accepting Dhan's array or row layouts."""
     rows = []
@@ -288,9 +431,9 @@ def fetch_expired_atm_option(index_name, start_date, end_date, option_type):
     cfg = INDEX_CONFIG[index_name]
     payload = {
         "exchangeSegment": cfg["option_segment"],
-        "interval": "1",
-        # Dhan's API examples specify the underlying securityId as a string.
-        "securityId": str(cfg["security_id"]),
+        # Dhan API schema expects numeric interval and securityId values.
+        "interval": 1,
+        "securityId": int(cfg["security_id"]),
         "instrument": "OPTIDX",
         "expiryFlag": "WEEK",
         # Expired-options endpoint: 1=near, 2=next, 3=far.
@@ -614,7 +757,7 @@ sensex_options = period_options(weekday=4)
 nifty_all = load_all(NIFTY_FILE)
 sensex_all = load_all(SENSEX_FILE)
 
-tab_n, tab_s, tab_summary = st.tabs(["NIFTY 50", "SENSEX", "Combined Summary"])
+tab_n, tab_s, tab_summary, tab_predictor = st.tabs(["NIFTY 50", "SENSEX", "Combined Summary", "Next Day Predictor"])
 
 with tab_n:
     nifty_edited, nifty_calc, nifty_selected = render_index(
@@ -644,5 +787,41 @@ with tab_summary:
         mime="text/csv",
     )
 
+with tab_predictor:
+    st.subheader("SHIVAYA — Next Day Closing Predictor")
+    st.caption("NIFTY 50 + SENSEX · DhanHQ daily OHLCV + live OHLC snapshot · walk-forward backtesting")
+    lookback = st.selectbox("Historical training and backtest window", [6, 12, 24], index=1, format_func=lambda x: f"{x} months", key="predictor_lookback")
+    if st.button("🔄 Fetch DhanHQ history + live snapshot for both indices", key="predictor_refresh"):
+        failures = []
+        for index_name in ("NIFTY 50", "SENSEX"):
+            try:
+                with st.spinner(f"Fetching {index_name} historical candles..."):
+                    hist = fetch_predictor_history(index_name, lookback)
+                live_ltp = None
+                live_note = "Live quote not available; using historical daily candles."
+                try:
+                    live_candle, live_ltp, live_note = fetch_predictor_live_candle(index_name)
+                    if live_candle:
+                        live_df = pd.DataFrame([live_candle]).set_index("date")
+                        hist = pd.concat([hist[hist.index != live_df.index[0]], live_df]).sort_index()
+                except Exception as live_exc:
+                    live_note = f"Historical candles saved; live quote unavailable: {live_exc}"
+                save_predictor_csv(index_name, hist)
+                ltp_text = fmt(live_ltp) if live_ltp is not None else "not available"
+                st.success(f"{index_name}: {len(hist)} daily candles saved. Latest LTP {ltp_text}. {live_note}")
+            except Exception as exc:
+                failures.append(f"{index_name}: {exc}")
+        for failure in failures:
+            st.error(failure)
+        st.rerun()
+    st.caption("The predictor trains on daily index candles. During regular market hours the current partial candle is included and clearly marked provisional; after hours it uses the latest completed daily candle.")
+    pred_left, pred_right = st.columns(2)
+    with pred_left:
+        render_predictor_index("NIFTY 50", lookback)
+    with pred_right:
+        render_predictor_index("SENSEX", lookback)
+    st.divider()
+    st.caption("Model: regularized linear regression on lagged returns, gap, intraday range, close location, EMA distance, RSI, volatility, ATR and volume change. Backtest: expanding-window walk-forward, no shuffled train/test split. The model is an estimate, not a guaranteed close or trade signal.")
+
 st.divider()
-st.caption("This build provides weekly date LOVs and local CSV persistence. DhanHQ live/historical data integration is not included in this update.")
+st.caption("SHIVAYA weekly NIFTY/SENSEX dashboard with DhanHQ historical/live data controls and a separate next-day closing forecast with walk-forward backtesting.")
