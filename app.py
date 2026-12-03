@@ -1,7 +1,10 @@
 import streamlit as st
 import pandas as pd
 from pathlib import Path
-from datetime import date, timedelta
+from datetime import date, timedelta, datetime
+import os
+import time
+import requests
 
 st.set_page_config(
     page_title="NIFTY & SENSEX Weekly Dashboard",
@@ -115,6 +118,323 @@ def save_period(all_data, edited, path):
     combined = combined.sort_values("Date", key=lambda s: pd.to_datetime(s, format="%d-%m-%Y"))
     combined[COLUMNS].to_csv(path, index=False)
 
+
+DHAN_BASE_URL = "https://api.dhan.co/v2"
+
+INDEX_CONFIG = {
+    "NIFTY 50": {
+        "security_id": 13,
+        "index_segment": "IDX_I",
+        "option_segment": "NSE_FNO",
+        "strike_step": 50,
+    },
+    "SENSEX": {
+        "security_id": 51,
+        "index_segment": "IDX_I",
+        "option_segment": "BSE_FNO",
+        "strike_step": 100,
+    },
+}
+
+def dhan_headers():
+    client_id = os.getenv("DHAN_CLIENT_ID", "").strip()
+    access_token = os.getenv("DHAN_ACCESS_TOKEN", "").strip()
+    if not client_id or not access_token:
+        raise RuntimeError(
+            "Dhan credentials are missing. Add DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN "
+            "in Render → Environment."
+        )
+    return {
+        "access-token": access_token,
+        "client-id": client_id,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+def dhan_post(endpoint, payload):
+    response = requests.post(
+        f"{DHAN_BASE_URL}{endpoint}",
+        headers=dhan_headers(),
+        json=payload,
+        timeout=35,
+    )
+    if response.status_code >= 400:
+        detail = response.text[:700]
+        raise RuntimeError(f"Dhan API {response.status_code} at {endpoint}: {detail}")
+    try:
+        body = response.json()
+    except ValueError:
+        raise RuntimeError(f"Dhan returned a non-JSON response for {endpoint}.")
+    if isinstance(body, dict) and str(body.get("status", "")).lower() == "failure":
+        raise RuntimeError(str(body.get("remarks") or body.get("message") or body)[:700])
+    return body
+
+def _to_trading_date(value):
+    if value is None:
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            # Convert epoch timestamps to the Indian market date, independent of Render's server timezone.
+            return pd.to_datetime(value, unit="s", utc=True).tz_convert("Asia/Kolkata").date().isoformat()
+        text_value = str(value)
+        try:
+            return pd.to_datetime(text_value, utc=False).date().isoformat()
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+def _find_candle_arrays(node):
+    """Find a Dhan OHLC response object containing parallel arrays."""
+    if isinstance(node, dict):
+        keys = {str(k).lower(): k for k in node.keys()}
+        time_key = next((keys[k] for k in ("timestamp", "time", "datetime") if k in keys), None)
+        open_key = next((keys[k] for k in ("open",) if k in keys), None)
+        close_key = next((keys[k] for k in ("close",) if k in keys), None)
+        if time_key and open_key and close_key:
+            ts = node[time_key]
+            op = node[open_key]
+            cl = node[close_key]
+            if isinstance(ts, list) and isinstance(op, list) and isinstance(cl, list):
+                rows = []
+                for i in range(min(len(ts), len(op), len(cl))):
+                    dt = _to_trading_date(ts[i])
+                    if dt:
+                        rows.append({
+                            "date": dt,
+                            "open": pd.to_numeric(op[i], errors="coerce"),
+                            "close": pd.to_numeric(cl[i], errors="coerce"),
+                        })
+                return rows
+        for value in node.values():
+            found = _find_candle_arrays(value)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for value in node:
+            found = _find_candle_arrays(value)
+            if found:
+                return found
+    return []
+
+def fetch_index_history(index_name, start_date, end_date):
+    cfg = INDEX_CONFIG[index_name]
+    # Include prior sessions for gap calculation; toDate is exclusive.
+    from_date = (start_date - timedelta(days=12)).isoformat()
+    to_date = (end_date + timedelta(days=1)).isoformat()
+    payload = {
+        "securityId": str(cfg["security_id"]),
+        "exchangeSegment": cfg["index_segment"],
+        "instrument": "INDEX",
+        "expiryCode": 0,
+        "oi": False,
+        "fromDate": from_date,
+        "toDate": to_date,
+    }
+    response = dhan_post("/charts/historical", payload)
+    rows = _find_candle_arrays(response)
+    if not rows:
+        raise RuntimeError(
+            f"Dhan returned no parseable daily candles for {index_name}. "
+            "Check the Data API subscription and index instrument mapping."
+        )
+    return {row["date"]: row for row in rows}
+
+def _find_option_daily_rows(node):
+    """Parse the rolling-option response, accepting Dhan's array or row layouts."""
+    rows = []
+    if isinstance(node, dict):
+        # Some responses return parallel arrays under data.
+        keys = {str(k).lower(): k for k in node.keys()}
+        date_key = next((keys[k] for k in ("timestamp", "date", "time") if k in keys), None)
+        open_key = keys.get("open")
+        close_key = keys.get("close")
+        if date_key and open_key and close_key:
+            dates, opens, closes = node[date_key], node[open_key], node[close_key]
+            if isinstance(dates, list) and isinstance(opens, list) and isinstance(closes, list):
+                for i in range(min(len(dates), len(opens), len(closes))):
+                    dt = _to_trading_date(dates[i])
+                    if dt:
+                        strike_values = node.get(keys.get("strike"), [])
+                        rows.append({
+                            "date": dt,
+                            "open": pd.to_numeric(opens[i], errors="coerce"),
+                            "close": pd.to_numeric(closes[i], errors="coerce"),
+                            "strike": pd.to_numeric(strike_values[i], errors="coerce")
+                                if isinstance(strike_values, list) and i < len(strike_values) else pd.NA,
+                        })
+                if rows:
+                    return rows
+        # Row-oriented response.
+        if any(k in keys for k in ("date", "timestamp", "time")) and open_key and close_key:
+            raw_date = node.get(date_key)
+            dt = _to_trading_date(raw_date)
+            if dt:
+                rows.append({
+                    "date": dt,
+                    "open": pd.to_numeric(node[open_key], errors="coerce"),
+                    "close": pd.to_numeric(node[close_key], errors="coerce"),
+                    "strike": pd.to_numeric(node.get(keys.get("strike")), errors="coerce"),
+                })
+                return rows
+        for value in node.values():
+            rows.extend(_find_option_daily_rows(value))
+    elif isinstance(node, list):
+        for value in node:
+            rows.extend(_find_option_daily_rows(value))
+    return rows
+
+def fetch_expired_atm_option(index_name, start_date, end_date, option_type):
+    cfg = INDEX_CONFIG[index_name]
+    payload = {
+        "exchangeSegment": cfg["option_segment"],
+        "interval": "1",
+        "securityId": cfg["security_id"],
+        "instrument": "OPTIDX",
+        "expiryFlag": "WEEK",
+        "expiryCode": 0,
+        "strike": "ATM",
+        "drvOptionType": option_type,
+        "requiredData": ["open", "close", "strike", "spot"],
+        "fromDate": start_date.isoformat(),
+        "toDate": (end_date + timedelta(days=1)).isoformat(),
+    }
+    response = dhan_post("/charts/rollingoption", payload)
+    rows = _find_option_daily_rows(response)
+    if not rows:
+        raise RuntimeError(
+            f"Dhan returned no historical {option_type} ATM option candles for {index_name}. "
+            "Expired-option history depends on Dhan's supported expiry/date range."
+        )
+
+    # The rolling-option endpoint returns intraday candles. Convert them to
+    # daily session open (first candle) and close (last candle).
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row["date"], []).append(row)
+    daily = {}
+    for trading_date, candles in grouped.items():
+        daily[trading_date] = {
+            "date": trading_date,
+            "open": candles[0].get("open"),
+            "close": candles[-1].get("close"),
+            "strike": next(
+                (c.get("strike") for c in candles if not pd.isna(c.get("strike"))),
+                pd.NA,
+            ),
+        }
+    return daily
+
+def fetch_live_option_chain(index_name):
+    cfg = INDEX_CONFIG[index_name]
+    base_payload = {
+        "UnderlyingScrip": cfg["security_id"],
+        "UnderlyingSeg": cfg["index_segment"],
+    }
+    expiry_response = dhan_post("/optionchain/expirylist", base_payload)
+    expiry_data = expiry_response.get("data", []) if isinstance(expiry_response, dict) else []
+    if not expiry_data:
+        raise RuntimeError(f"Dhan did not return an option expiry for {index_name}.")
+    expiry = sorted(str(x) for x in expiry_data)[0]
+
+    # Dhan documents a 3-second interval between unique option-chain requests.
+    time.sleep(3.1)
+    chain_response = dhan_post(
+        "/optionchain",
+        {**base_payload, "Expiry": expiry},
+    )
+    data = chain_response.get("data", {}) if isinstance(chain_response, dict) else {}
+    spot = pd.to_numeric(data.get("last_price"), errors="coerce")
+    option_map = data.get("oc", {})
+    if pd.isna(spot) or not option_map:
+        raise RuntimeError(f"Dhan option chain response was incomplete for {index_name}.")
+
+    strike_key = min(option_map.keys(), key=lambda k: abs(float(k) - float(spot)))
+    atm_strike = float(strike_key)
+    atm = option_map[strike_key]
+    ce = atm.get("ce", {}) or {}
+    pe = atm.get("pe", {}) or {}
+    return {
+        "expiry": expiry,
+        "spot": float(spot),
+        "strike": atm_strike,
+        "call_ltp": pd.to_numeric(ce.get("last_price"), errors="coerce"),
+        "put_ltp": pd.to_numeric(pe.get("last_price"), errors="coerce"),
+    }
+
+def merge_dhan_historical(index_name, start_date, end_date, existing):
+    index_rows = fetch_index_history(index_name, start_date, end_date)
+    call_rows = fetch_expired_atm_option(index_name, start_date, end_date, "CALL")
+    put_rows = fetch_expired_atm_option(index_name, start_date, end_date, "PUT")
+
+    out = existing.copy()
+    for i, row in out.iterrows():
+        dt = datetime.strptime(row["Date"], "%d-%m-%Y").date().isoformat()
+        idx = index_rows.get(dt)
+        call = call_rows.get(dt)
+        put = put_rows.get(dt)
+
+        if idx:
+            out.at[i, "INDEX OPEN"] = idx["open"]
+            out.at[i, "INDEX CLOSE"] = idx["close"]
+            # Previous trading session close is used as the gap reference.
+            prior_dates = [d for d in index_rows.keys() if d < dt]
+            if prior_dates:
+                prev_close = index_rows[max(prior_dates)]["close"]
+                out.at[i, "GAP UP / DOWN POINTS"] = idx["open"] - prev_close
+        if call:
+            out.at[i, "CALL Premium open Value"] = call["open"]
+            out.at[i, "CALL Premium Closing Value"] = call["close"]
+            if not pd.isna(call.get("strike")):
+                out.at[i, "ATM STRIKE PRICE"] = call["strike"]
+        if put:
+            out.at[i, "PUT Premium open Value"] = put["open"]
+            out.at[i, "PUT Premium Closing Value"] = put["close"]
+            if not pd.isna(put.get("strike")) and pd.isna(out.at[i, "ATM STRIKE PRICE"]):
+                out.at[i, "ATM STRIKE PRICE"] = put["strike"]
+    return out
+
+def merge_dhan_live(index_name, existing):
+    cfg = INDEX_CONFIG[index_name]
+    quote_response = dhan_post(
+        "/marketfeed/ohlc",
+        {cfg["index_segment"]: [cfg["security_id"]]},
+    )
+    quote_root = quote_response.get("data", {}).get(cfg["index_segment"], {})
+    quote = quote_root.get(str(cfg["security_id"]), {})
+    ohlc = quote.get("ohlc", {}) or {}
+    live_price = pd.to_numeric(quote.get("last_price"), errors="coerce")
+    live_open = pd.to_numeric(ohlc.get("open"), errors="coerce")
+    if pd.isna(live_price) or pd.isna(live_open):
+        raise RuntimeError(f"Dhan live index quote was incomplete for {index_name}.")
+
+    chain = fetch_live_option_chain(index_name)
+    today = date.today()
+    today_text = today.strftime("%d-%m-%Y")
+    out = existing.copy()
+    matches = out.index[out["Date"] == today_text].tolist()
+    if not matches:
+        raise RuntimeError(
+            f"Today ({today_text}) is not part of the selected weekly period. "
+            "Select the current weekly period to add live values."
+        )
+    i = matches[0]
+    out.at[i, "INDEX OPEN"] = live_open
+    out.at[i, "INDEX CLOSE"] = live_price  # live LTP until official close is available
+    out.at[i, "ATM STRIKE PRICE"] = chain["strike"]
+    out.at[i, "CALL Premium open Value"] = pd.NA
+    out.at[i, "CALL Premium Closing Value"] = chain["call_ltp"]
+    out.at[i, "PUT Premium open Value"] = pd.NA
+    out.at[i, "PUT Premium Closing Value"] = chain["put_ltp"]
+
+    # Live gap reference: latest prior daily close from Dhan.
+    hist = fetch_index_history(index_name, today - timedelta(days=12), today)
+    prior_dates = [d for d in hist.keys() if d < today.isoformat()]
+    if prior_dates:
+        out.at[i, "GAP UP / DOWN POINTS"] = live_open - hist[max(prior_dates)]["close"]
+    return out, chain
+
+
 def render_index(name, all_data, path, options, key):
     labels = [x[0] for x in options]
     cycle_weekday = 2 if name == "NIFTY 50" else 4
@@ -190,6 +510,36 @@ def render_index(name, all_data, path, options, key):
     edited = edited_with_total.iloc[:-1][COLUMNS].copy()
     calc = numeric(edited)
 
+    st.markdown("**DhanHQ data controls**")
+    fetch_hist_col, fetch_live_col = st.columns(2)
+    with fetch_hist_col:
+        if st.button(f"📥 Fetch historical data — {name}", key=f"hist_{key}_{start.isoformat()}"):
+            try:
+                with st.spinner(f"Fetching {name} historical index and ATM option data from DhanHQ..."):
+                    fetched = merge_dhan_historical(name, start, end, edited)
+                    save_period(all_data, fetched, path)
+                    st.session_state[revision_key] += 1
+                st.success("Historical data fetched and saved. The table will refresh.")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+    with fetch_live_col:
+        if st.button(f"🔴 Fetch live snapshot — {name}", key=f"live_{key}_{start.isoformat()}"):
+            try:
+                with st.spinner(f"Fetching {name} live index and ATM option-chain data from DhanHQ..."):
+                    fetched, live_chain = merge_dhan_live(name, edited)
+                    save_period(all_data, fetched, path)
+                    st.session_state[revision_key] += 1
+                st.success(
+                    f"Live snapshot saved. ATM {live_chain['strike']:.0f}, "
+                    f"expiry {live_chain['expiry']}. Index close field shows live LTP until market close."
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+
+    calc = numeric(edited)
+
     m1, m2, m3 = st.columns(3)
     valid_diff = calc["DIFFERENCE"].dropna()
     valid_call = calc["CALL Premium Change"].dropna()
@@ -239,6 +589,11 @@ with st.sidebar:
     st.divider()
     st.write("Difference = Close − Open")
     st.write("Premium change = Closing premium − Opening premium")
+    st.divider()
+    st.subheader("DhanHQ connection")
+    st.write("Credentials are read from Render Environment Variables.")
+    st.caption("Required: DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN")
+    st.caption("Historical expired-option data and live option-chain data require Dhan Data API access.")
 
 # Historical and future LOV periods: 01-Jan-2015 through 31-Dec-2035.
 # NIFTY cycles begin on Wednesday; SENSEX cycles begin on Friday.

@@ -1,34 +1,41 @@
-# SHIVAYA NIFTY & SENSEX Weekly Dashboard
+# SHIVAYA NIFTY & SENSEX Weekly Dashboard — DhanHQ
 
-## Render settings
+## Render build settings
 Build command:
 `pip install -r requirements.txt`
 
 Start command:
 `streamlit run app.py --server.port $PORT --server.address 0.0.0.0`
 
-## Weekly LOV rules
-- NIFTY 50: Wednesday through Tuesday.
-- SENSEX: Friday through Thursday.
-- Saturday and Sunday are excluded from the daily table.
-- Select a weekly period from the dropdown (LOV) in each index tab.
-- Historical and future weekly periods are available from 01-Jan-2015 through 31-Dec-2035.
-- The default selection is the current weekly cycle.
-- Each index saves data by date to dashboard_data CSV files so changing the LOV does not overwrite another saved week.
+## Render Environment Variables
+Add these in Render → SHIVAYA service → Environment:
+- `DHAN_CLIENT_ID` = your Dhan Client ID
+- `DHAN_ACCESS_TOKEN` = your current Dhan access token
+
+Never commit credentials to GitHub or paste them into chat.
+
+## Weekly cycles
+- NIFTY 50: Wednesday to Tuesday.
+- SENSEX: Friday to Thursday.
+- Saturday and Sunday are excluded.
+- Historical weekly LOV spans 2015–2035.
+
+## DhanHQ integration
+- Historical index daily OHLC: `/charts/historical`
+- Historical rolling ATM option candles: `/charts/rollingoption`
+- Live index quote: `/marketfeed/ohlc`
+- Live ATM CE/PE premiums: `/optionchain/expirylist` and `/optionchain`
+
+Click **Fetch historical data** for the selected week. Click **Fetch live snapshot** while viewing the current weekly cycle. Live index close is populated with the current LTP until the official close is available; live option open values are left blank because the option-chain endpoint supplies current LTP, not the session's opening premium.
+
+## Important limitations and checks
+- Dhan Data API subscription is required for historical/real-time data endpoints.
+- Dhan access tokens are time-limited; refresh the Render environment variable when Dhan expires the token.
+- Dhan expired-option history has a bounded historical window. Older weekly dates may not have option-premium data even if the index daily history exists.
+- The rolling-option API uses the ATM-relative contract (`strike: ATM`) and weekly expiry (`expiryFlag: WEEK`, `expiryCode: 0`). Validate the returned expiry/strike against the intended historical weekly contract before using the figures.
+- Index IDs are configured as NIFTY 50 = 13 and SENSEX = 51, both on `IDX_I`; verify these IDs in your Dhan scrip master/account before production use.
+- The application reports API errors in the relevant index tab. No credentials are embedded in source code.
 
 ## Run locally
 `pip install -r requirements.txt`
 `streamlit run app.py`
-
-
-## Weekly total row
-A bold WEEKLY TOTAL strip is rendered directly below the editable daily table.
-It sums GAP UP / DOWN POINTS and DIFFERENCE. Non-additive values (index prices,
-ATM strikes, and daily option premiums) are intentionally left blank.
-
-
-## Single-table weekly total
-The WEEKLY TOTAL row is now the final row inside the same editable table.
-It displays the sum of GAP UP / DOWN POINTS and INDEX DIFFERENCE.
-Click Save to persist daily rows and refresh the total row. The summary row
-is excluded from saved daily records.
