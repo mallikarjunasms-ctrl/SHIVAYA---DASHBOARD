@@ -133,10 +133,29 @@ def render_index_tab(label, original, file_path):
     # Re-render calculated difference in a read-only view so it updates immediately.
     st.markdown("**Calculated movement**")
     view_cols = [
-        "DAY", "Date", "DIFFERENCE", "CALL Premium Change", "PUT Premium Change"
+        "DAY", "Date", "GAP UP / DOWN POINTS", "DIFFERENCE",
+        "CALL Premium Change", "PUT Premium Change"
     ]
+    movement_view = calculated[view_cols].copy()
+
+    # Add a bottom total row for cumulative point/premium movement.
+    # Raw index prices and ATM strikes are intentionally not summed.
+    total_row = {
+        "DAY": "TOTAL",
+        "Date": "",
+        "GAP UP / DOWN POINTS": calculated["GAP UP / DOWN POINTS"].sum(min_count=1),
+        "DIFFERENCE": calculated["DIFFERENCE"].sum(min_count=1),
+        "CALL Premium Change": calculated["CALL Premium Change"].sum(min_count=1),
+        "PUT Premium Change": calculated["PUT Premium Change"].sum(min_count=1),
+    }
+    movement_view = pd.concat(
+        [movement_view, pd.DataFrame([total_row])],
+        ignore_index=True
+    )
+
     st.dataframe(
-        calculated[view_cols].style.format({
+        movement_view.style.format({
+            "GAP UP / DOWN POINTS": lambda x: fmt_num(x),
             "DIFFERENCE": lambda x: fmt_num(x),
             "CALL Premium Change": lambda x: fmt_num(x),
             "PUT Premium Change": lambda x: fmt_num(x),
@@ -144,6 +163,7 @@ def render_index_tab(label, original, file_path):
         use_container_width=True,
         hide_index=True,
     )
+    st.caption("TOTAL sums gap points, index point movement, and daily CALL/PUT premium changes. Index open/close prices and ATM strikes are not added because their sums are not meaningful.")
 
     c1, c2, c3 = st.columns(3)
     valid_idx = calculated["DIFFERENCE"].dropna()
