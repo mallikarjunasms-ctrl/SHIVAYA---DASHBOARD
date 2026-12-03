@@ -62,3 +62,15 @@ PERSISTENCE
 The app stores editable weekly data and predictor OHLCV CSV files in dashboard_data/.
 On Render, local filesystem persistence may be ephemeral unless a persistent disk is
 configured. Back up CSVs or use persistent storage if the deployment must retain them.
+
+
+WINDOWS QUICK START
+1. Install Python 3.10 or newer.
+2. Open a terminal in this folder and run: pip install -r requirements.txt
+3. Set DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN as environment variables.
+4. Run: streamlit run app.py
+5. Open the local URL printed by Streamlit (normally http://localhost:8501).
+
+The predictor is a real interactive Streamlit tab in the same app as the weekly dashboard.
+It is not a standalone image or a separate mock-up. The forecast panels remain empty until
+valid DhanHQ history is fetched and saved.

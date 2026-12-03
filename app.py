@@ -340,47 +340,58 @@ def save_predictor_csv(index_name, df):
     out.reset_index().to_csv(path, index=False)
 
 def render_predictor_index(index_name, months):
+    """Render one full forecast card with historical validation, not placeholder data."""
     history = load_predictor_csv(index_name)
-    st.markdown(f"**{index_name}**")
+    st.markdown(f"### {index_name}")
     if history.empty:
-        st.info("No predictor history saved yet. Fetch DhanHQ history to initialize this index.")
+        st.info("No predictor history saved yet. Use **Fetch DhanHQ history + live snapshot** above.")
         return
     try:
         result = forecast_next_close(history)
-        status = st.info if result["direction"] == "SIDEWAYS" else st.success if result["direction"] == "BULLISH" else st.warning
-        status(f"{result['direction']} · As of {result['as_of']} · Forecast return {result['predicted_return_pct']:+.3f}%")
-        forecast_table = pd.DataFrame([
-            {"Metric": "Last available close", "Value": fmt(result["base_close"])},
-            {"Metric": "Expected next close", "Value": fmt(result["predicted_close"])},
-            {"Metric": "Expected lower range (80% empirical error band)", "Value": fmt(result["lower_range"])},
-            {"Metric": "Expected upper range (80% empirical error band)", "Value": fmt(result["upper_range"])},
-            {"Metric": "Model direction", "Value": result["direction"]},
-            {"Metric": "Estimated move", "Value": f"{result['predicted_return_pct']:+.3f}%"},
-        ])
-        st.dataframe(forecast_table, use_container_width=True, hide_index=True)
+        direction = result["direction"]
+        tone = {"BULLISH": "🟢", "BEARISH": "🔴", "SIDEWAYS": "🟡"}.get(direction, "⚪")
+        st.markdown(f"#### {tone} {direction}  ·  Forecast for next trading session")
+        st.caption(f"Based on candles through {result['as_of']} · {len(history):,} saved daily candles")
+
+        a, b, c = st.columns(3)
+        a.metric("Estimated next close", fmt(result["predicted_close"]), f"{result['predicted_return_pct']:+.3f}%")
+        b.metric("Latest available close", fmt(result["base_close"]))
+        c.metric("Historical error range", f"{fmt(result['lower_range'])} – {fmt(result['upper_range'])}")
+
+        bt = result["backtest"]
         metrics = result["metrics"]
+        st.markdown("**Walk-forward backtest**")
         if metrics.get("samples", 0):
-            metric_table = pd.DataFrame([
-                {"Backtest measure": "Walk-forward forecasts", "Result": metrics["samples"]},
-                {"Backtest measure": "Directional accuracy", "Result": f"{metrics['directional_accuracy']:.1f}%"},
-                {"Backtest measure": "Mean absolute close error", "Result": fmt(metrics["mae"])},
-                {"Backtest measure": "Root mean squared close error", "Result": fmt(metrics["rmse"])},
-                {"Backtest measure": "Mean signed error (forecast − actual)", "Result": fmt(metrics["mean_error"])},
-                {"Backtest measure": "80th percentile absolute error", "Result": fmt(metrics["residual_abs_q80"])},
-            ])
-            st.dataframe(metric_table, use_container_width=True, hide_index=True)
-            st.caption("Backtest uses expanding-window walk-forward predictions. Accuracy is historical and is not a probability that tomorrow's forecast will be correct.")
-            hist = result["backtest"].copy().tail(20)
-            if not hist.empty:
-                hist["date"] = pd.to_datetime(hist["date"]).dt.strftime("%d-%b-%Y")
-                hist = hist.rename(columns={"date": "Forecast origin", "predicted_close": "Predicted close", "actual_close": "Actual next close", "predicted_return_pct": "Predicted move %", "actual_return_pct": "Actual move %", "direction_correct": "Direction correct", "absolute_error": "Absolute error"})
-                st.markdown("**Recent walk-forward backtest results (last 20)**")
-                st.dataframe(hist[["Forecast origin", "Predicted close", "Actual next close", "Predicted move %", "Actual move %", "Direction correct", "Absolute error"]], use_container_width=True, hide_index=True)
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Directional accuracy", f"{metrics['directional_accuracy']:.1f}%")
+            m2.metric("Forecast samples", f"{metrics['samples']:,}")
+            m3.metric("Mean absolute error", fmt(metrics["mae"]))
+            m4.metric("RMSE", fmt(metrics["rmse"]))
+
+            if not bt.empty:
+                chart = bt.tail(30).copy()
+                chart["date"] = pd.to_datetime(chart["date"])
+                chart = chart.set_index("date")[["predicted_close", "actual_close"]]
+                chart = chart.rename(columns={"predicted_close": "Predicted close", "actual_close": "Actual next close"})
+                st.line_chart(chart, use_container_width=True)
+
+                st.markdown("**Recent backtest sessions**")
+                recent = bt.tail(15).copy()
+                recent["date"] = pd.to_datetime(recent["date"]).dt.strftime("%d-%b-%Y")
+                recent = recent.rename(columns={
+                    "date": "Forecast date", "predicted_close": "Predicted close",
+                    "actual_close": "Actual next close", "predicted_return_pct": "Predicted move %",
+                    "actual_return_pct": "Actual move %", "direction_correct": "Direction correct",
+                    "absolute_error": "Absolute error",
+                })
+                st.dataframe(recent[["Forecast date", "Predicted close", "Actual next close", "Predicted move %", "Actual move %", "Direction correct", "Absolute error"]], use_container_width=True, hide_index=True)
+            st.caption(f"Mean signed error: {fmt(metrics['mean_error'])} points · 80th percentile absolute error: {fmt(metrics['residual_abs_q80'])} points")
+            st.caption("Backtest forecasts are generated one session at a time using only data available at each forecast date. Historical accuracy is not a probability of tomorrow's forecast being correct.")
         else:
-            st.info(metrics.get("message", "Not enough backtest samples yet."))
-        st.caption(f"Saved daily candles: {len(history)} · Data through {pd.Timestamp(history.index.max()).date()} · History window selected at fetch: {months} months")
+            st.info(metrics.get("message", "Not enough history to calculate backtest metrics."))
+        st.caption(f"Saved data through {pd.Timestamp(history.index.max()).date()} · Selected fetch window: {months} months")
     except Exception as exc:
-        st.warning(f"Predictor needs more valid history or could not calculate: {exc}")
+        st.warning(f"Forecast unavailable: {exc}")
 
 
 def _find_option_daily_rows(node):
@@ -789,9 +800,15 @@ with tab_summary:
 
 with tab_predictor:
     st.subheader("SHIVAYA — Next Day Closing Predictor")
-    st.caption("NIFTY 50 + SENSEX · DhanHQ daily OHLCV + live OHLC snapshot · walk-forward backtesting")
-    lookback = st.selectbox("Historical training and backtest window", [6, 12, 24], index=1, format_func=lambda x: f"{x} months", key="predictor_lookback")
-    if st.button("🔄 Fetch DhanHQ history + live snapshot for both indices", key="predictor_refresh"):
+    st.caption("Live DhanHQ index data · next-session close estimate · historical walk-forward validation")
+    control_col, action_col = st.columns([1, 2])
+    with control_col:
+        lookback = st.selectbox("Historical training window", [6, 12, 24], index=1, format_func=lambda x: f"{x} months", key="predictor_lookback")
+    with action_col:
+        st.write("")
+        st.write("")
+        refresh_predictor = st.button("🔄 Fetch history + live snapshot for NIFTY & SENSEX", key="predictor_refresh", use_container_width=True)
+    if refresh_predictor:
         failures = []
         for index_name in ("NIFTY 50", "SENSEX"):
             try:
@@ -814,14 +831,14 @@ with tab_predictor:
         for failure in failures:
             st.error(failure)
         st.rerun()
-    st.caption("The predictor trains on daily index candles. During regular market hours the current partial candle is included and clearly marked provisional; after hours it uses the latest completed daily candle.")
+    st.info("During market hours, a valid live index candle is used as a provisional input. Outside market hours, the forecast uses the latest completed daily candle. The next-session estimate updates when you fetch fresh data.")
     pred_left, pred_right = st.columns(2)
     with pred_left:
         render_predictor_index("NIFTY 50", lookback)
     with pred_right:
         render_predictor_index("SENSEX", lookback)
     st.divider()
-    st.caption("Model: regularized linear regression on lagged returns, gap, intraday range, close location, EMA distance, RSI, volatility, ATR and volume change. Backtest: expanding-window walk-forward, no shuffled train/test split. The model is an estimate, not a guaranteed close or trade signal.")
+    st.caption("Model inputs: lagged returns, opening gap, intraday range, close location, EMA distance, RSI, volatility, ATR and volume change. Validation: expanding-window walk-forward with no shuffled train/test split. Forecasts are estimates, not guaranteed closing prices or trade signals.")
 
 st.divider()
 st.caption("SHIVAYA weekly NIFTY/SENSEX dashboard with DhanHQ historical/live data controls and a separate next-day closing forecast with walk-forward backtesting.")
