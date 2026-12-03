@@ -292,7 +292,9 @@ def fetch_expired_atm_option(index_name, start_date, end_date, option_type):
         "securityId": cfg["security_id"],
         "instrument": "OPTIDX",
         "expiryFlag": "WEEK",
-        "expiryCode": 0,
+        # Expired-options endpoint uses 1=near, 2=next, 3=far.
+        # 0 is rejected by Dhan with DH-905 ("expiryCode is required").
+        "expiryCode": 1,
         "strike": "ATM",
         "drvOptionType": option_type,
         "requiredData": ["open", "close", "strike", "spot"],

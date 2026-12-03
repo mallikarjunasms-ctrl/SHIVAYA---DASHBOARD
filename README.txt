@@ -39,3 +39,10 @@ Click **Fetch historical data** for the selected week. Click **Fetch live snapsh
 ## Run locally
 `pip install -r requirements.txt`
 `streamlit run app.py`
+
+
+## Fix for Dhan DH-905 on /charts/rollingoption
+The expired-options endpoint now sends expiryCode=1 (near expiry).
+Dhan's expired-options API uses expiryCode 1=near, 2=next, 3=far;
+0 is rejected as missing. The daily index historical endpoint keeps
+its separate expiryCode=0 setting where applicable.
