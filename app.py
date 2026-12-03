@@ -536,54 +536,35 @@ def fetch_expired_atm_option(index_name, start_date, end_date, option_type):
 
     rows = []
     for chunk_start, chunk_end_exclusive in _date_chunks(supported_start, supported_end):
-
-payload = {
-    "exchangeSegment": cfg["option_segment"],
-    "interval": 1,
-    "securityId": str(cfg["security_id"]),
-    "instrument": cfg["instrument"],
-    "expiryFlag": cfg["expiry_flag"],
-    "expiryCode": 1,
-    "strike": "ATM",
-    "drvOptionType": option_type,
-    "requiredData": [
-        "open",
-        "high",
-        "low",
-        "close",
-        "iv",
-        "volume",
-        "strike",
-        "oi",
-        "spot"
-    ],
-    "fromDate": chunk_start.isoformat(),
-    "toDate": (chunk_end_exclusive - timedelta(days=1)).isoformat(),
-}
-
-response = dhan_post("/charts/rollingoption", payload)
-rows.extend(_find_option_daily_rows(response))
+        payload = {
+            "exchangeSegment": cfg["option_segment"],
+            # Dhan's SDK accepts security_id as a string; interval is integer 1.
+            "interval": 1,
+            "securityId": str(cfg["security_id"]),
+            "instrument": cfg["instrument"],
+            "expiryFlag": cfg["expiry_flag"],
+            # For /charts/rollingoption Dhan currently uses 1=near, 2=next, 3=far.
+            "expiryCode": 1,
+            "strike": "ATM",
+            "drvOptionType": option_type,
+            "requiredData": [
+                "open", "high", "low", "close",
+                "iv", "volume", "strike", "oi", "spot",
+            ],
+            "fromDate": chunk_start.isoformat(),
+            "toDate": (chunk_end_exclusive - timedelta(days=1)).isoformat(),
+        }
         try:
             response = dhan_post("/charts/rollingoption", payload)
-        except Exception as first_exc:
-            # Dhan's published OpenAPI schema lists interval as a string enum,
-            # while its official Python SDK serializes it as an integer.
-            # Retry only this type representation; do not silently change the
-            # requested expiry, strike, segment, or date range.
-            retry_payload = dict(payload)
-            retry_payload["interval"] = str(payload["interval"])
-            try:
-                response = dhan_post("/charts/rollingoption", retry_payload)
-            except Exception as second_exc:
-                safe_payload = dict(retry_payload)
-                raise RuntimeError(
-                    "Dhan rejected the rolling-options request using both documented "
-                    "interval representations (integer 1 and string '1'). "
-                    f"Integer attempt: {first_exc}. String attempt: {second_exc}. "
-                    f"Request parameters (no credentials): {safe_payload}. "
-                    "If this persists, verify the underlying security ID, option segment, "
-                    "weekly/monthly expiry availability, and Data API entitlement."
-                ) from second_exc
+        except Exception as exc:
+            safe_payload = dict(payload)
+            raise RuntimeError(
+                "Dhan rejected the rolling-options request. "
+                f"Request parameters (no credentials): {safe_payload}. "
+                f"Provider response: {exc}. "
+                "Check the configured security ID, option exchange segment, expiry "
+                "availability, and Dhan Data API entitlement."
+            ) from exc
         rows.extend(_find_option_daily_rows(response))
 
     if not rows:

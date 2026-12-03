@@ -66,3 +66,11 @@ RUN LOCALLY
 PERSISTENCE
 Weekly records and predictor OHLCV are saved under dashboard_data/. Render's local
 filesystem may be ephemeral unless a persistent disk is configured. Back up the CSVs.
+
+
+ROLLING OPTIONS REQUEST UPDATE
+- app.py sends securityId as a string and interval as integer 1.
+- Requests all documented rolling-option data fields.
+- Sends inclusive toDate values for each <=30-calendar-day batch.
+- Removes the previous interval retry logic.
+- Python syntax checked locally. Live DhanHQ account/API acceptance has not been verified.
