@@ -22,18 +22,26 @@ COLUMNS = [
 ]
 EDITABLE_COLUMNS = [c for c in COLUMNS if c not in ["DAY", "Date", "DIFFERENCE"]]
 
-def period_options(anchor, weekday, count=104):
-    """Build weekly LOV entries. weekday: Monday=0 ... Sunday=6."""
-    start = anchor
+def period_options(weekday, first_date=date(2015, 1, 1), last_date=date(2035, 12, 31)):
+    """Build historical and future weekly LOV entries. weekday: Monday=0 ... Sunday=6."""
+    start = first_date
+    while start.weekday() != weekday:
+        start += timedelta(days=1)
+    options = []
+    while start <= last_date:
+        end = start + timedelta(days=6)
+        label = f"{start:%d-%b-%Y} to {end:%d-%b-%Y}"
+        options.append((label, start))
+        start += timedelta(days=7)
+    return options
+
+def current_period_start(weekday, today=None):
+    """Return the weekly cycle start date containing today."""
+    today = today or date.today()
+    start = today
     while start.weekday() != weekday:
         start -= timedelta(days=1)
-    options = []
-    for i in range(count):
-        d1 = start + timedelta(days=7 * i)
-        d2 = d1 + timedelta(days=6)
-        label = f"{d1:%d-%b-%Y} to {d2:%d-%b-%Y}"
-        options.append((label, d1))
-    return options
+    return start
 
 def session_dates(start, end):
     days = []
@@ -109,9 +117,11 @@ def save_period(all_data, edited, path):
 
 def render_index(name, all_data, path, options, key):
     labels = [x[0] for x in options]
+    cycle_weekday = 2 if name == "NIFTY 50" else 4
+    default_start = current_period_start(cycle_weekday)
     default_label = next(
-        (label for label, start in options if start == (date(2026, 11, 4) if name == "NIFTY 50" else date(2026, 11, 6))),
-        labels[0],
+        (label for label, start in options if start == default_start),
+        labels[-1],
     )
     selected = st.selectbox(
         f"Select {name} weekly period",
@@ -218,9 +228,10 @@ with st.sidebar:
     st.write("Difference = Close − Open")
     st.write("Premium change = Closing premium − Opening premium")
 
-# Include historical and forward weekly LOV periods around the user's example week.
-nifty_options = period_options(date(2026, 11, 4), weekday=2, count=104)
-sensex_options = period_options(date(2026, 11, 6), weekday=4, count=104)
+# Historical and future LOV periods: 01-Jan-2015 through 31-Dec-2035.
+# NIFTY cycles begin on Wednesday; SENSEX cycles begin on Friday.
+nifty_options = period_options(weekday=2)
+sensex_options = period_options(weekday=4)
 
 nifty_all = load_all(NIFTY_FILE)
 sensex_all = load_all(SENSEX_FILE)
