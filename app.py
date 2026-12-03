@@ -323,6 +323,28 @@ def fetch_predictor_live_candle(index_name):
     return {"date": pd.Timestamp(now.date()), "open": float(op), "high": float(hi),
             "low": float(lo), "close": float(ltp), "volume": np.nan}, float(ltp), "Live intraday candle included; forecast is provisional until market close."
 
+def _live_candle_path(index_name):
+    return PREDICTOR_DIR / ("nifty_live.csv" if index_name == "NIFTY 50" else "sensex_live.csv")
+
+def load_live_predictor_candle(index_name):
+    path = _live_candle_path(index_name)
+    if not path.exists():
+        return None
+    try:
+        df = pd.read_csv(path, parse_dates=["date"]).set_index("date").sort_index()
+        return df.tail(1) if not df.empty else None
+    except Exception:
+        return None
+
+def save_live_predictor_candle(index_name, candle):
+    path = _live_candle_path(index_name)
+    if candle is None:
+        path.unlink(missing_ok=True)
+        return
+    out = pd.DataFrame([candle]).set_index("date")
+    out.index.name = "date"
+    out.reset_index().to_csv(path, index=False)
+
 def load_predictor_csv(index_name):
     path = PREDICTOR_DIR / ("nifty.csv" if index_name == "NIFTY 50" else "sensex.csv")
     if not path.exists():
@@ -347,11 +369,15 @@ def render_predictor_index(index_name, months):
         st.info("No predictor history saved yet. Use **Fetch DhanHQ history + live snapshot** above.")
         return
     try:
-        result = forecast_next_close(history)
+        live_input = load_live_predictor_candle(index_name)
+        result = forecast_next_close(history, current_candle=live_input)
         direction = result["direction"]
         tone = {"BULLISH": "🟢", "BEARISH": "🔴", "SIDEWAYS": "🟡"}.get(direction, "⚪")
         st.markdown(f"#### {tone} {direction}  ·  Forecast for next trading session")
-        st.caption(f"Based on candles through {result['as_of']} · {len(history):,} saved daily candles")
+        state_note = "LIVE / PROVISIONAL input" if result.get("provisional") else "completed daily candle"
+        st.caption(f"Based on {state_note} through {result['as_of']} · {len(history):,} completed daily candles")
+        if not result.get("model_used"):
+            st.warning("The statistical model did not beat the previous-close baseline in walk-forward testing. The displayed estimate therefore falls back to the previous-close benchmark (Sideways), rather than showing an unreliable model move.")
 
         a, b, c = st.columns(3)
         a.metric("Estimated next close", fmt(result["predicted_close"]), f"{result['predicted_return_pct']:+.3f}%")
@@ -367,6 +393,7 @@ def render_predictor_index(index_name, months):
             m2.metric("Forecast samples", f"{metrics['samples']:,}")
             m3.metric("Mean absolute error", fmt(metrics["mae"]))
             m4.metric("RMSE", fmt(metrics["rmse"]))
+            st.caption(f"Previous-close baseline MAE: {fmt(metrics.get('baseline_mae'))} points · Model beats baseline: {'Yes' if metrics.get('beats_baseline') else 'No'}")
 
             if not bt.empty:
                 chart = bt.tail(30).copy()
@@ -819,9 +846,14 @@ with tab_predictor:
                 try:
                     live_candle, live_ltp, live_note = fetch_predictor_live_candle(index_name)
                     if live_candle:
-                        live_df = pd.DataFrame([live_candle]).set_index("date")
-                        hist = pd.concat([hist[hist.index != live_df.index[0]], live_df]).sort_index()
+                        # Keep today's unfinished candle separate: it may be used as a
+                        # provisional forecast input, but never as a historical close/label.
+                        hist = hist[hist.index != pd.Timestamp(live_candle["date"])]
+                        save_live_predictor_candle(index_name, live_candle)
+                    else:
+                        save_live_predictor_candle(index_name, None)
                 except Exception as live_exc:
+                    save_live_predictor_candle(index_name, None)
                     live_note = f"Historical candles saved; live quote unavailable: {live_exc}"
                 save_predictor_csv(index_name, hist)
                 ltp_text = fmt(live_ltp) if live_ltp is not None else "not available"
@@ -831,7 +863,7 @@ with tab_predictor:
         for failure in failures:
             st.error(failure)
         st.rerun()
-    st.info("During market hours, a valid live index candle is used as a provisional input. Outside market hours, the forecast uses the latest completed daily candle. The next-session estimate updates when you fetch fresh data.")
+    st.info("During market hours, a valid live index candle is used only as a provisional forecast input and is excluded from model training/backtesting. Outside market hours, the forecast uses the latest completed daily candle. The next-session estimate updates when you fetch fresh data.")
     pred_left, pred_right = st.columns(2)
     with pred_left:
         render_predictor_index("NIFTY 50", lookback)

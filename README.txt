@@ -29,9 +29,14 @@ NEW TAB: SHIVAYA NEXT DAY CLOSING PREDICTOR
   Outside that session window, the model uses the latest completed daily candle.
 - Saves predictor history separately under dashboard_data/predictor_history/.
 - Lookback choices: 6, 12 or 24 months (12 months is the default).
-- Walk-forward backtest uses expanding training windows; no random shuffle or future
-  candle leakage is used. Reports directional accuracy, MAE, RMSE, mean error,
-  80th percentile absolute error and recent prediction-vs-actual rows.
+- Walk-forward backtest uses expanding training windows and completed daily candles only.
+  An unfinished live candle is stored separately and can be used only as a provisional
+  forecast feature row; it is never used as a historical close, training label or backtest
+  actual. Reports directional accuracy, MAE, RMSE, mean error, 80th percentile absolute
+  error, previous-close baseline MAE and recent prediction-vs-actual rows.
+- The model is used only when its walk-forward MAE beats the previous-close baseline.
+  Otherwise the estimate falls back to the previous-close benchmark and displays a
+  warning. This is a conservative fallback, not a guarantee of forecast accuracy.
 
 MODEL DETAILS / INTERPRETATION
 - Regularized linear regression with lagged returns, opening gap, intraday return,

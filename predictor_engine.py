@@ -1,10 +1,5 @@
-"""SHIVAYA next-session close model and strictly walk-forward backtest.
-
-Uses only information available at each forecast origin. No future candle values
-are used to construct features for that forecast.
-"""
+"""SHIVAYA next-session close model with completed-candle-only validation."""
 from __future__ import annotations
-
 import numpy as np
 import pandas as pd
 
@@ -44,17 +39,10 @@ def build_features(candles: pd.DataFrame) -> pd.DataFrame:
     df["ema20_gap"] = close / close.ewm(span=20, adjust=False).mean() - 1
     df["rsi14"] = _rsi(close) / 100.0 - 0.5
     df["volatility10"] = df["ret_1"].rolling(10, min_periods=5).std()
-    tr = pd.concat([
-        df["high"] - df["low"],
-        (df["high"] - prev_close).abs(),
-        (df["low"] - prev_close).abs(),
-    ], axis=1).max(axis=1)
+    tr = pd.concat([df["high"] - df["low"], (df["high"] - prev_close).abs(), (df["low"] - prev_close).abs()], axis=1).max(axis=1)
     df["atr_pct"] = tr.rolling(14, min_periods=5).mean() / close
     vol = df["volume"].replace(0, np.nan)
-    volume_change = vol.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan).clip(-5, 5)
-    # Index volume is not always supplied by the broker. Treat unavailable volume
-    # as neutral rather than discarding every training row.
-    df["volume_change"] = volume_change.fillna(0.0)
+    df["volume_change"] = vol.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan).clip(-5, 5).fillna(0.0)
     df[FEATURES] = df[FEATURES].replace([np.inf, -np.inf], np.nan)
     return df
 
@@ -72,43 +60,38 @@ def _fit_ridge_predict(train_x: np.ndarray, train_y: np.ndarray, test_x: np.ndar
     try:
         beta = np.linalg.solve(x.T @ x + penalty, x.T @ train_y)
     except np.linalg.LinAlgError:
-        beta = np.linalg.pinv(x.T @ x + penalty) @ x.T @ train_y
+        beta = np.linalg.pinv(x.T @ x + penalty) @ (x.T @ train_y)
     return float(xt @ beta)
 
 
-def _prepare(candles: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
+def _prepare(candles: pd.DataFrame):
     feat = build_features(candles)
-    # Target at date t is the return from close(t) to close(t+1).
     target = feat["close"].shift(-1) / feat["close"] - 1
     valid = feat[FEATURES].notna().all(axis=1) & target.notna()
     return feat.loc[valid].copy(), target.loc[valid].copy()
 
 
-def walk_forward_backtest(candles: pd.DataFrame, min_train: int = 25) -> tuple[pd.DataFrame, dict]:
+def walk_forward_backtest(candles: pd.DataFrame, min_train: int = 40):
     feat, target = _prepare(candles)
     rows = []
-    # At forecast origin i, train labels only from rows before i. The final
-    # available candle is not a labelled sample because its next close is unknown.
     for i in range(min_train, len(feat)):
-        train_x = feat[FEATURES].iloc[:i].to_numpy(dtype=float)
-        train_y = target.iloc[:i].to_numpy(dtype=float)
-        pred = _fit_ridge_predict(train_x, train_y, feat[FEATURES].iloc[i].to_numpy(dtype=float))
+        pred = _fit_ridge_predict(feat[FEATURES].iloc[:i].to_numpy(float), target.iloc[:i].to_numpy(float), feat[FEATURES].iloc[i].to_numpy(float))
         actual = float(target.iloc[i])
-        origin_close = float(feat["close"].iloc[i])
-        actual_close = origin_close * (1 + actual)
-        predicted_close = origin_close * (1 + pred)
+        base = float(feat["close"].iloc[i])
+        model_close = base * (1 + pred)
+        actual_close = base * (1 + actual)
         rows.append({
-            "date": feat.index[i], "base_close": origin_close,
-            "predicted_return_pct": pred * 100,
-            "actual_return_pct": actual * 100,
-            "predicted_close": predicted_close,
-            "actual_close": actual_close,
+            "date": feat.index[i], "base_close": base,
+            "predicted_return_pct": pred * 100, "actual_return_pct": actual * 100,
+            "predicted_close": model_close, "actual_close": actual_close,
             "direction_correct": (pred >= 0) == (actual >= 0),
-            "absolute_error": abs(predicted_close - actual_close),
+            "absolute_error": abs(model_close - actual_close),
+            "baseline_close": base,
+            "baseline_error": abs(base - actual_close),
         })
     result = pd.DataFrame(rows)
     if result.empty:
-        return result, {"samples": 0, "message": f"Need at least {min_train + 15} valid daily candles for a meaningful walk-forward test."}
+        return result, {"samples": 0, "message": f"Need at least {min_train + 15} valid completed daily candles for a meaningful walk-forward test."}
     errors = result["predicted_close"] - result["actual_close"]
     metrics = {
         "samples": int(len(result)),
@@ -118,49 +101,48 @@ def walk_forward_backtest(candles: pd.DataFrame, min_train: int = 25) -> tuple[p
         "mean_error": float(errors.mean()),
         "median_absolute_error": float(errors.abs().median()),
         "residual_abs_q80": float(errors.abs().quantile(0.80)),
+        "baseline_mae": float(result["baseline_error"].mean()),
     }
+    metrics["beats_baseline"] = metrics["mae"] < metrics["baseline_mae"]
     return result, metrics
 
 
-def forecast_next_close(candles: pd.DataFrame, min_train: int = 25) -> dict:
-    feat, target = _prepare(candles)
-    # Features include the latest candle, while training labels stop one candle
-    # earlier so every training target is already known at forecast time.
-    all_features = build_features(candles)
-    latest = all_features.dropna(subset=FEATURES + ["close"])
-    if len(latest) < min_train + 1:
-        raise ValueError(f"Need at least {min_train + 1} usable daily candles; found {len(latest)}.")
-    train_feat = feat
-    train_y = target
+def forecast_next_close(candles: pd.DataFrame, current_candle: pd.DataFrame | None = None, min_train: int = 40) -> dict:
+    """Train/backtest on completed candles; optionally use today's partial candle only as forecast features."""
+    completed = candles.copy().sort_index()
+    train_feat, train_y = _prepare(completed)
     if len(train_feat) < min_train:
-        raise ValueError(f"Need at least {min_train} labelled historical sessions; found {len(train_feat)}.")
+        raise ValueError(f"Need at least {min_train} labelled completed historical sessions; found {len(train_feat)}.")
+    prediction_series = completed
+    provisional = current_candle is not None and not current_candle.empty
+    if provisional:
+        # A partial live candle is a forecast input only. It is never a training label or backtest actual.
+        prediction_series = pd.concat([completed[completed.index != current_candle.index[-1]], current_candle]).sort_index()
+    all_features = build_features(prediction_series)
+    latest = all_features.dropna(subset=FEATURES + ["close"])
+    if latest.empty:
+        raise ValueError("Not enough recent daily candles to calculate forecast features.")
     latest_row = latest.iloc[-1]
-    pred_return = _fit_ridge_predict(
-        train_feat[FEATURES].to_numpy(dtype=float),
-        train_y.to_numpy(dtype=float),
-        latest_row[FEATURES].to_numpy(dtype=float),
-    )
+    raw_return = _fit_ridge_predict(train_feat[FEATURES].to_numpy(float), train_y.to_numpy(float), latest_row[FEATURES].to_numpy(float))
+    bt, metrics = walk_forward_backtest(completed, min_train=min_train)
+    # A complex model must earn its place: if historical walk-forward MAE is worse
+    # than simply forecasting no change, fall back to the previous close baseline.
+    use_model = bool(metrics.get("samples", 0)) and metrics.get("beats_baseline", False)
+    pred_return = raw_return if use_model else 0.0
     base = float(latest_row["close"])
     predicted_close = base * (1 + pred_return)
-    bt, metrics = walk_forward_backtest(candles, min_train=min_train)
     if len(bt) >= 8:
         band = float(bt["absolute_error"].quantile(0.80))
     else:
         band = float(max(base * float(latest_row.get("volatility10", 0.01) or 0.01), base * 0.003))
-    # Avoid a degenerate interval even in unusually quiet samples.
     band = max(band, base * 0.0015)
     threshold = max(0.0015, float(latest_row.get("volatility10", 0.01) or 0.01) * 0.10)
     direction = "BULLISH" if pred_return > threshold else "BEARISH" if pred_return < -threshold else "SIDEWAYS"
     return {
         "as_of": pd.Timestamp(latest.index[-1]).date().isoformat(),
-        "base_close": base,
-        "predicted_return_pct": pred_return * 100,
-        "predicted_close": predicted_close,
-        "direction": direction,
-        "lower_range": predicted_close - band,
-        "upper_range": predicted_close + band,
-        "range_band_points": band,
-        "metrics": metrics,
-        "backtest": bt,
-        "features": {k: float(latest_row[k]) if pd.notna(latest_row[k]) else None for k in FEATURES},
+        "provisional": provisional, "model_used": use_model, "raw_model_return_pct": raw_return * 100,
+        "base_close": base, "predicted_return_pct": pred_return * 100,
+        "predicted_close": predicted_close, "direction": direction,
+        "lower_range": predicted_close - band, "upper_range": predicted_close + band,
+        "range_band_points": band, "metrics": metrics, "backtest": bt,
     }
