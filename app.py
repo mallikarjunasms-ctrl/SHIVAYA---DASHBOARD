@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os
+import urllib.request
 from datetime import date, timedelta
 from pathlib import Path
 import pandas as pd
@@ -17,6 +18,24 @@ st.caption("NIFTY + SENSEX · NSE participant-wise OI · Dhan historical prices 
 DATA=Path("data"); DATA.mkdir(exist_ok=True)
 for f in ["participants_raw.csv","participants_normalized.csv","nifty_prices.csv","sensex_prices.csv"]:
     (DATA/f).touch(exist_ok=True)
+    # Automatically refresh participant history from GitHub
+PARTICIPANT_CSV_URL = (
+    "https://raw.githubusercontent.com/"
+    "mallikarjunasms-ctrl/SHIVAYA---DASHBOARD/"
+    "nse-data/participants_normalized.csv"
+)
+
+@st.cache_data(ttl=300)
+def fetch_participant_history():
+    with urllib.request.urlopen(PARTICIPANT_CSV_URL, timeout=20) as response:
+        return response.read()
+
+try:
+    participant_csv = fetch_participant_history()
+    if participant_csv:
+        (DATA / "participants_normalized.csv").write_bytes(participant_csv)
+except Exception as exc:
+    st.warning(f"GitHub participant data refresh failed: {exc}")
 
 with st.sidebar:
     st.header("Data controls")
