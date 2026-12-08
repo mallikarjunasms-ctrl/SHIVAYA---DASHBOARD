@@ -124,7 +124,7 @@ def normalize_participant_frame(raw: pd.DataFrame, fallback_date=None) -> pd.Dat
 def load_uploaded_csv(uploaded_files) -> pd.DataFrame:
     frames=[]
     for f in uploaded_files:
-        raw=pd.read_csv(f)
+        raw=pd.read_csv(f, header=1)  # NSE CSV row 1 is a title; row 2 contains the actual column headers.
         fallback=None
         m=re.search(r"(\d{2})(\d{2})(\d{4})", getattr(f,"name",""))
         if m:

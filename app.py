@@ -121,10 +121,41 @@ else:
     st.success(f"Participant history loaded: {inst['date'].min().date()} to {inst['date'].max().date()} · {len(inst)} sessions")
     with st.expander("Latest FII / PRO positioning",expanded=True):
         latest=inst.iloc[-1]
+        previous=inst.iloc[-2] if len(inst) > 1 else None
         cols=st.columns(4)
         for i,(label,key) in enumerate([("FII net futures","fii_fut_net"),("PRO net futures","pro_fut_net"),("FII futures L/S","fii_fut_long_short_ratio"),("PRO futures L/S","pro_fut_long_short_ratio")]):
             val=latest.get(key,float("nan"))
-            cols[i].metric(label,"—" if pd.isna(val) else f"{val:,.2f}")
+            delta_key = key.replace("_fut_net", "_fut_net_change") if key.endswith("_fut_net") else None
+            delta = latest.get(delta_key, float("nan")) if delta_key else float("nan")
+            cols[i].metric(label,"—" if pd.isna(val) else (f"{val:,.0f}" if "net" in key else f"{val:.3f}"),
+                           None if pd.isna(delta) else f"{delta:+,.0f} vs previous session")
+        if previous is None:
+            st.info("Only one report session is loaded. Import at least two consecutive NSE reports to calculate daily position changes.")
+        else:
+            st.markdown("**Daily change in futures positions**")
+            rows=[]
+            for participant, prefix in [("FII","fii"),("PRO","pro")]:
+                net_now=float(latest.get(f"{prefix}_fut_net", float("nan")))
+                net_prev=float(previous.get(f"{prefix}_fut_net", float("nan")))
+                change=net_now-net_prev
+                if pd.isna(net_now) or pd.isna(net_prev):
+                    signal="Unavailable"
+                elif change > 0:
+                    signal="Net position shifted bullish"
+                elif change < 0:
+                    signal="Net position shifted bearish"
+                else:
+                    signal="No net change"
+                rows.append({"Participant":participant,"Net futures":net_now,"Previous session":net_prev,"Daily net change":change,"Interpretation":signal})
+            st.dataframe(pd.DataFrame(rows),use_container_width=True,hide_index=True)
+            fii_change=float(latest.get("fii_fut_net",0))-float(previous.get("fii_fut_net",0))
+            pro_change=float(latest.get("pro_fut_net",0))-float(previous.get("pro_fut_net",0))
+            if fii_change * pro_change < 0:
+                st.warning("FII and PRO net futures changed in opposite directions between the two uploaded sessions. This is a positioning divergence, not a standalone CE/PE entry signal.")
+            elif fii_change * pro_change > 0:
+                st.success("FII and PRO net futures changed in the same direction between the two uploaded sessions.")
+            else:
+                st.info("Insufficient or unchanged net-position movement to classify FII–PRO direction.")
     tabs=st.tabs(["NIFTY","SENSEX","Institutional history","Methodology"])
     with tabs[0]: nifty=show_index("NIFTY","nifty_prices.csv")
     with tabs[1]: sensex=show_index("SENSEX","sensex_prices.csv")

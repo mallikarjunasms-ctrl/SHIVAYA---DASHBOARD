@@ -45,6 +45,7 @@ Verify these IDs against the latest Dhan instrument master before use. If Dhan r
 The app calls Dhan v2 `POST /charts/historical` for daily candles. It does not place orders.
 
 ## NSE participant reports
+The NSE CSV has a title row before the actual column-header row. The importer reads the second row as the header (`header=1`) so participant names and futures/options columns are mapped correctly. Import at least two sessions to see daily net-position changes.
 The downloader first checks the official NSE/NSCCL archive path `https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_DDMMYYYY.csv`, then tries the legacy archive path as a fallback. If automated access is blocked, open [NSE All Reports – Derivatives](https://www.nseindia.in/all-reports-derivatives), select F&O > Participant wise Open Interest, download the CSV reports, and import them with the uploader. The unavailable weekday count can include exchange holidays as well as missing or blocked archive responses.
 
 Missing report days are not filled with zero. Check the downloaded date coverage before relying on the score. Historical archive availability may be incomplete.
