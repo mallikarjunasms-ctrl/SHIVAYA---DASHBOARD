@@ -7,12 +7,16 @@ import pandas as pd
 import requests
 
 BASE = "https://www.nseindia.com"
-REPORT_PAGE = "https://www.nseindia.com/all-reports-derivatives"
-ARCHIVE = "https://nsearchives.nseindia.com/content/fo/"
+REPORT_PAGE = "https://www.nseindia.in/all-reports-derivatives"
+# NSE publishes participant-wise F&O OI under the NSCCL archive path.
+ARCHIVES = (
+    "https://nsearchives.nseindia.com/content/nsccl/",
+    "https://nsearchives.nseindia.com/content/fo/",  # legacy fallback
+)
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/121 Safari/537.36",
     "Accept": "text/csv,application/json,text/plain,*/*",
-    "Referer": "https://www.nseindia.com/",
+    "Referer": "https://www.nseindia.in/all-reports-derivatives",
 }
 
 def _session():
@@ -27,37 +31,45 @@ def _session():
 
 def report_url_for_day(day: date) -> str:
     # NSE archive naming convention: fao_participant_oi_DDMMYYYY.csv
-    return urljoin(ARCHIVE, f"fao_participant_oi_{day:%d%m%Y}.csv")
+    return urljoin(ARCHIVES[0], f"fao_participant_oi_{day:%d%m%Y}.csv")
 
 def download_day(day: date, session=None) -> pd.DataFrame | None:
     s = session or _session()
-    url = report_url_for_day(day)
-    try:
-        r = s.get(url, timeout=20)
-        if r.status_code != 200 or not r.content or b"<html" in r.content[:500].lower():
-            return None
-        df = pd.read_csv(io.BytesIO(r.content))
-        df["report_date"] = pd.Timestamp(day)
-        df["source_file"] = url.rsplit("/", 1)[-1]
-        return df
-    except Exception:
-        return None
+    filename = f"fao_participant_oi_{day:%d%m%Y}.csv"
+    for archive in ARCHIVES:
+        url = urljoin(archive, filename)
+        try:
+            r = s.get(url, timeout=20)
+            if r.status_code != 200 or not r.content:
+                continue
+            # Reject NSE block pages / HTML error responses before parsing.
+            prefix = r.content[:1000].lstrip().lower()
+            if b"<html" in prefix or b"<!doctype html" in prefix:
+                continue
+            df = pd.read_csv(io.BytesIO(r.content))
+            if df.empty or len(df.columns) < 2:
+                continue
+            df["report_date"] = pd.Timestamp(day)
+            df["source_file"] = filename
+            return df
+        except Exception:
+            continue
+    return None
 
 def download_range(start: date, end: date, progress=None) -> tuple[list[pd.DataFrame], list[str]]:
     s = _session()
     frames, missing = [], []
-    days = (end-start).days + 1
-    for i in range(days):
-        d = start + timedelta(days=i)
-        if d.weekday() >= 5:
-            continue
+    trading_weekdays = [start + timedelta(days=i) for i in range((end-start).days + 1)
+                        if (start + timedelta(days=i)).weekday() < 5]
+    total = len(trading_weekdays)
+    for idx, d in enumerate(trading_weekdays, start=1):
         df = download_day(d, s)
         if df is not None:
             frames.append(df)
         else:
             missing.append(d.isoformat())
         if progress:
-            progress(min(i+1, days), days, d)
+            progress(idx, total, d)
         time.sleep(0.12)
     return frames, missing
 

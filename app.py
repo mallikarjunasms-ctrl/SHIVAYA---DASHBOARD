@@ -34,8 +34,9 @@ with st.sidebar:
             normalized.to_csv(DATA/"participants_normalized.csv",index=False)
             st.success(f"Downloaded {len(frames)} reports.")
         else:
-            st.error("No NSE reports downloaded. NSE may block automated archive requests; use the CSV uploader below.")
-        if missing: st.warning(f"{len(missing)} dates unavailable/blocked. Missing dates are not assumed to be zero.")
+            st.error("No NSE reports downloaded from the official archive. Use the official NSE All Reports page to download F&O → Participant wise Open Interest CSV files, then import them below.")
+            st.markdown("[Open NSE All Reports – Derivatives](https://www.nseindia.in/all-reports-derivatives)")
+        if missing: st.warning(f"{len(missing)} weekdays had no report returned (this can include exchange holidays, unavailable archive dates or blocked requests). Missing dates are not assumed to be zero.")
     uploads=st.file_uploader("Or upload NSE participant OI CSV files",type=["csv"],accept_multiple_files=True)
     if uploads and st.button("Import uploaded CSVs",use_container_width=True):
         imported=load_uploaded_csv(uploads)
