@@ -15,8 +15,8 @@ from quant_engine import run_quant_forecast
 
 load_dotenv()
 st.set_page_config(page_title="SHIVAYA QUANT V2", page_icon="📊", layout="wide")
-st.title("SHIVAYA | Quantitative Institutional Market Predictor")
-st.caption("NIFTY + SENSEX · Mathematical daily forecasts · Walk-forward validation · FII/PRO positioning")
+st.title("SHIVAYA | NIFTY & SENSEX Daily Market View")
+st.caption("Simple daily direction · Expected opening · Intraday view · FII/PRO context")
 DATA = Path("data")
 DATA.mkdir(exist_ok=True)
 for f in ["participants_raw.csv", "participants_normalized.csv", "nifty_prices.csv", "sensex_prices.csv"]:
@@ -103,80 +103,143 @@ if not raw.empty:
 else:
     inst = pd.DataFrame()
 
-def pct(v):
-    return "—" if pd.isna(v) else f"{v * 100:.1f}%"
 
-def show_probability_block(title, result):
-    st.markdown(f"**{title}**")
+def pct(v):
+    return "—" if pd.isna(v) else f"{v * 100:.0f}%"
+
+def simple_signal(result):
+    """Translate model probabilities into a cautious, easy-to-read market bias."""
     if not result or not result.get("ready"):
-        st.info((result or {}).get("reason", "Not enough history to calculate this forecast."))
-        return
+        return ("WAIT", "Not enough reliable history to calculate a signal.", "🟡")
     probs = result["probabilities"]
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Bearish", pct(probs["bearish"]))
-    c2.metric("Sideways", pct(probs["sideways"]))
-    c3.metric("Bullish", pct(probs["bullish"]))
-    st.write(f"**Model direction:** {result['direction']}  ·  **Expected move:** {result['expected_return'] * 100:+.3f}% ({result['expected_points']:+,.1f} points)")
-    if not pd.isna(result["historical_accuracy"]):
-        st.caption(f"Walk-forward class accuracy: {result['historical_accuracy'] * 100:.1f}% across {result['tested_forecasts']} completed forecasts. Directional accuracy excluding sideways: {pct(result['directional_accuracy'])}.")
-    st.caption(f"Training observations: {result['train_samples']} · Highest class probability: {pct(result['max_probability'])}")
+    bull, bear, side = probs["bullish"], probs["bearish"], probs["sideways"]
+    strongest = max(bull, bear, side)
+    if side >= strongest or abs(bull - bear) < 0.08 or strongest < 0.42:
+        return ("WAIT / RANGE", "The model does not show a clear directional advantage. Avoid forcing a CALL or PUT trade.", "🟡")
+    if bull > bear:
+        return ("BULLISH BIAS", "Prefer the CALL side only after price confirms strength. This is not an automatic buy signal.", "🟢")
+    return ("BEARISH BIAS", "Prefer the PUT side only after price confirms weakness. This is not an automatic buy signal.", "🔴")
+
+def explain_market(px, result, inst_score=None):
+    notes = []
+    if len(px) >= 50:
+        close = float(px["close"].iloc[-1])
+        ema20 = float(px["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+        ema50 = float(px["close"].ewm(span=50, adjust=False).mean().iloc[-1])
+        notes.append("Price is above both 20-day and 50-day averages." if close > ema20 and close > ema50
+                     else "Price is below both 20-day and 50-day averages." if close < ema20 and close < ema50
+                     else "Price is between or crossing its 20-day and 50-day averages.")
+    if result and result.get("ready"):
+        p = result["probabilities"]
+        notes.append(f"Model view: Bullish {pct(p['bullish'])}, Bearish {pct(p['bearish'])}, Sideways {pct(p['sideways'])}.")
+    if inst_score is not None and pd.notna(inst_score):
+        notes.append(f"Institutional positioning score: {float(inst_score):+.1f} (supporting context, not a trade trigger).")
+    return notes
 
 def show_index(name, pricefile):
     st.subheader(name)
     px = read_csv(DATA / pricefile)
     if px.empty:
-        st.warning("No Dhan daily price history found. Fetch price history from the sidebar.")
+        st.warning("Price data is missing. Use the left panel → Fetch index price history.")
         return
+    px = px.sort_values("date").dropna(subset=["close"]).reset_index(drop=True)
     if inst.empty:
-        st.warning("No NSE participant history found. Quantitative price-only forecasts can still run, but institutional features will be neutral.")
         scored = add_price_confirmation(px, pd.DataFrame(columns=["date", "institutional_score"]))
     else:
         scored = add_price_confirmation(px, inst)
     fc = make_forecast(scored)
     q = run_quant_forecast(px, inst if not inst.empty else None)
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Legacy directional score", fc["score"], help="Original score, not probability")
-    c2.metric("Legacy bias", fc["label"])
-    c3.metric("Legacy CE / PE bias", fc["ce_pe_bias"])
-    c4.metric("Latest close", f'{fc["close"]:,.2f}')
-    if q.get("ready"):
-        st.divider()
-        st.markdown("### Quant V2 — next trading session")
-        st.caption(f"Forecast origin: {q['as_of']} · {q['observations']} daily candles · Separate models for gap, intraday and close-to-close movement")
-        show_probability_block("1. Closing direction (next close vs latest close)", q["close"])
-        low = q["close"].get("expected_range_low")
-        high = q["close"].get("expected_range_high")
-        if low is not None and high is not None:
-            st.info(f"ATR-based reference range (not a probability interval): {low:,.2f} – {high:,.2f}")
-        col_a, col_b = st.columns(2)
-        with col_a:
-            show_probability_block("2. Opening gap (next open vs latest close)", q["opening_gap"])
-        with col_b:
-            show_probability_block("3. Intraday direction (next close vs next open)", q["intraday"])
+
+    if not q.get("ready"):
+        st.warning("Forecast not ready: " + q.get("reason", "More price history is required."))
+        st.caption(f"Available price history: {len(px)} daily candles.")
+        return
+
+    close_result = q["close"]
+    signal, instruction, emoji = simple_signal(close_result)
+    as_of = q.get("as_of", "unknown")
+    latest_date = pd.to_datetime(px["date"].iloc[-1]).date()
+    age_days = (date.today() - latest_date).days
+    if age_days > 1:
+        st.warning(f"DATA IS NOT CURRENT: latest price candle is {latest_date}. Refresh Dhan prices before using today's view.")
     else:
-        st.warning("Quant V2 is not ready: " + q.get("reason", "More daily candles are required."))
-    flags = []
-    if fc["fii_short_covering"]: flags.append("FII short covering")
-    if fc["fii_fresh_short"]: flags.append("FII fresh short buildup")
-    if fc["fii_long_unwinding"]: flags.append("FII long unwinding")
-    if fc["fii_long_build"]: flags.append("FII long buildup")
-    st.write("**Latest institutional events:** " + (", ".join(flags) if flags else "No dominant FII futures event detected"))
-    if fc.get("fii_pro_divergence", False):
-        st.warning("FII vs PRO disagreement: " + fc.get("fii_pro_divergence_label", "Opposing institutional positioning") + ". Reduce conviction and wait for price confirmation.")
+        st.caption(f"Based on latest completed daily candle: {latest_date}")
+
+    # One clear decision area first.
+    st.markdown("#### TODAY'S MARKET VIEW")
+    c1, c2, c3 = st.columns([1.25, 1, 1])
+    c1.metric("Market direction", f"{emoji} {signal}")
+    c2.metric("Latest index value", f"{float(px['close'].iloc[-1]):,.2f}")
+    c3.metric("Model expected move", f"{close_result['expected_points']:+,.0f} points")
+    if signal == "WAIT / RANGE":
+        st.warning(instruction)
+    elif signal == "BULLISH BIAS":
+        st.success(instruction)
     else:
-        st.success("No material FII–PRO disagreement detected in the latest session.")
+        st.error(instruction)
+
+    prob = close_result["probabilities"]
+    st.markdown("**What the model expects for the next close**")
+    p1, p2, p3 = st.columns(3)
+    p1.metric("Up move", pct(prob["bullish"]))
+    p2.metric("Sideways", pct(prob["sideways"]))
+    p3.metric("Down move", pct(prob["bearish"]))
+    st.progress(float(max(0, min(1, close_result["max_probability"]))))
+    st.caption("These are model estimates, not guaranteed odds. They are not calibrated probabilities.")
+
+    with st.expander("Why is the dashboard showing this view?", expanded=True):
+        for note in explain_market(px, close_result, fc.get("institutional_score")):
+            st.write("• " + note)
+        if fc.get("fii_pro_divergence", False):
+            st.warning("FII and PRO positions are moving differently. Treat the forecast with extra caution.")
+        else:
+            st.write("• No major FII–PRO disagreement was detected in the latest participant report.")
+
+    # Opening and intraday views separated and described in everyday language.
+    st.markdown("#### NEXT SESSION: OPENING AND INTRADAY")
+    a, b = st.columns(2)
+    with a:
+        r = q.get("opening_gap", {})
+        st.markdown("**1. Expected opening**")
+        if r.get("ready"):
+            st.write(f"**{r['direction']}**")
+            st.write(f"Up {pct(r['probabilities']['bullish'])} · Flat {pct(r['probabilities']['sideways'])} · Down {pct(r['probabilities']['bearish'])}")
+        else:
+            st.info(r.get("reason", "Opening forecast unavailable."))
+    with b:
+        r = q.get("intraday", {})
+        st.markdown("**2. Expected move after opening**")
+        if r.get("ready"):
+            st.write(f"**{r['direction']}**")
+            st.write(f"Up {pct(r['probabilities']['bullish'])} · Flat {pct(r['probabilities']['sideways'])} · Down {pct(r['probabilities']['bearish'])}")
+        else:
+            st.info(r.get("reason", "Intraday forecast unavailable."))
+
+    low = close_result.get("expected_range_low")
+    high = close_result.get("expected_range_high")
+    if low is not None and high is not None:
+        st.info(f"Normal daily movement reference (ATR range): {low:,.2f} to {high:,.2f}. This is a volatility reference, not a target.")
+
+    # Simple chart.
+    st.markdown("#### INDEX PRICE TREND")
     fig = go.Figure()
-    fig.add_trace(go.Candlestick(x=scored["date"], open=scored["open"], high=scored["high"], low=scored["low"], close=scored["close"], name=name))
-    fig.add_trace(go.Scatter(x=scored["date"], y=scored["ema20"], name="EMA 20", line=dict(width=1)))
-    fig.update_layout(height=430, xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=25, b=10))
+    fig.add_trace(go.Candlestick(x=px["date"], open=px["open"], high=px["high"], low=px["low"], close=px["close"], name=name))
+    fig.add_trace(go.Scatter(x=px["date"], y=px["close"].ewm(span=20, adjust=False).mean(), name="20-day average", line=dict(width=1)))
+    fig.update_layout(height=360, xaxis_rangeslider_visible=False, margin=dict(l=5, r=5, t=15, b=5))
     st.plotly_chart(fig, use_container_width=True)
-    st.markdown("**Legacy historical signal backtest**")
-    btcols = st.columns(3)
-    for i, n in enumerate([1, 2, 3]):
-        bt = backtest(scored, n)
-        btcols[i].metric(f"{n}-day legacy hit rate", "—" if pd.isna(bt["accuracy"]) else f'{bt["accuracy"] * 100:.1f}%', f'{bt["trades"]} signals')
-    display_cols = [c for c in ["date", "close", "institutional_score", "price_score", "directional_score", "bias", "ce_pe_bias", "fii_pro_divergence_label"] if c in scored]
-    st.dataframe(scored.tail(15)[display_cols], use_container_width=True, hide_index=True)
+
+    with st.expander("Model reliability and historical testing"):
+        st.write(f"Historical test accuracy: {pct(close_result['historical_accuracy'])} across {close_result['tested_forecasts']} completed forecasts.")
+        st.write(f"Directional accuracy (excluding sideways sessions): {pct(close_result['directional_accuracy'])}.")
+        st.write(f"Model trained using {close_result['train_samples']} prior observations; data through {as_of}.")
+        st.caption("Historical accuracy is a diagnostic, not a promise of future performance. This model does not calculate option premiums, entry prices, stop-losses or targets.")
+        btcols = st.columns(3)
+        for i, n in enumerate([1, 2, 3]):
+            bt = backtest(scored, n)
+            btcols[i].metric(f"{n}-day legacy hit rate", "—" if pd.isna(bt["accuracy"]) else f'{bt["accuracy"] * 100:.1f}%', f'{bt["trades"]} signals')
+
+    with st.expander("Advanced data (for review only)"):
+        st.dataframe(scored.tail(10), use_container_width=True, hide_index=True)
     return scored
 
 if inst.empty:
@@ -204,31 +267,27 @@ else:
                 signal = "Net position shifted bullish" if change > 0 else ("Net position shifted bearish" if change < 0 else "No net change")
                 rows.append({"Participant": participant, "Net futures": now, "Previous session": prev, "Daily net change": change, "Interpretation": signal})
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    tabs = st.tabs(["NIFTY", "SENSEX", "Institutional history", "Methodology"])
+    tabs = st.tabs(["NIFTY", "SENSEX", "FII / PRO data", "How to read this dashboard"])
     with tabs[0]:
         show_index("NIFTY", "nifty_prices.csv")
     with tabs[1]:
         show_index("SENSEX", "sensex_prices.csv")
     with tabs[2]:
-        st.subheader("FII / PRO positioning history")
+        st.subheader("FII / PRO positioning history (supporting information)")
         cols = [c for c in ["date", "fii_fut_net", "pro_fut_net", "fii_call_net", "fii_put_net", "pro_call_net", "pro_put_net", "institutional_score", "fii_pro_divergence_label"] if c in inst]
         if not inst.empty:
             st.line_chart(inst.set_index("date")[["fii_fut_net", "pro_fut_net"]])
             st.dataframe(inst[cols].tail(60), use_container_width=True, hide_index=True)
     with tabs[3]:
         st.markdown("""
-### Quant V2 methodology
-- Daily returns: close-to-close returns over 1, 2, 3, 5, 10 and 20 sessions.
-- Candle structure: gap, open-to-close return, body strength, wick size, close location and range.
-- Volatility: ATR(14), ATR percentage, 5/20-session realised volatility and range relative to ATR.
-- Trend/momentum: RSI(14), EMA 5/20/50 distance and return z-score.
-- Institutional context: robust-normalised FII/PRO futures and options-proxy shifts plus divergence flag.
-- Three separate next-session targets: opening gap, open-to-close intraday return, and close-to-close return.
-- Each target has bearish/sideways/bullish classes using a volatility-aware neutral band.
-- Multinomial logistic model is refitted in a walk-forward process. Each historical forecast uses only outcomes available by that forecast date.
-- Reported accuracy is an out-of-sample historical diagnostic, not a guarantee or calibrated probability.
-- ATR reference range is not a statistical confidence interval.
-- NSE participant-wise OI is aggregate index derivatives positioning and cannot isolate NIFTY from SENSEX. The same institutional overlay is used for both.
-- Daily candles cannot provide intraday 5-minute entries, option premium forecasts, or live VWAP. Those require separate intraday and option-chain datasets.
-- This is a research prototype. Include transaction costs, slippage and execution constraints before considering any strategy.
+### How to read the dashboard
+- **BULLISH BIAS:** the model sees a stronger chance of an upward move. Consider CALL-side setups only after live price confirms.
+- **BEARISH BIAS:** the model sees a stronger chance of a downward move. Consider PUT-side setups only after live price confirms.
+- **WAIT / RANGE:** the model does not see a clear advantage. Avoid forcing a trade.
+- **Up / Sideways / Down percentages:** estimates from historical price behaviour and mathematical indicators. They are not guaranteed probabilities.
+- **Expected points:** model-estimated next-close movement from the latest close, not an intraday target.
+- **Opening:** estimates whether the next session may open above, near, or below the previous close.
+- **After opening:** estimates the next session's open-to-close direction.
+- **FII / PRO:** supporting institutional context only. NSE participant data is aggregate index-derivatives data and cannot isolate NIFTY from SENSEX.
+- **Important:** refresh Dhan price history after each market close. This dashboard is a research aid, not an automatic CE/PE buy signal.
         """)
